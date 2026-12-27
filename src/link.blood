@@ -1,0 +1,47 @@
+/// The ledger: which session in one agent continues which session in the other, and how far each
+/// side has been carried. It holds ids and offsets, never conversation text.
+namespace ferry.link
+
+@derive(std.Json)
+pub struct Side {
+    id: str
+    path: str
+    /// Bytes of the file already carried to the other side.
+    offset: u64
+    /// Last record carried.
+    tip: str
+    /// Ferry created this session, so it may add to it.
+    ours: bool
+}
+
+@derive(std.Json)
+pub struct Link {
+    cwd: str
+    claude: Side
+    codex: Side
+    /// Commit checked out at the last switch.
+    head: str
+}
+
+@derive(std.Json)
+pub struct Ledger {
+    version: u64
+    links: Vec<Link>
+}
+
+pub fn dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("FERRY_HOME") is .Some(d) { return d }
+    "${std.sys.Env.var("HOME") ?? ""}/.ferry"
+}
+
+pub fn load() -> Ledger needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let path = "${dir()}/links.json"
+    if !std.sys.Fs.exists(path)? { return Ledger { version: 1, links: Vec.new() } }
+    std.json.decode<Ledger>(std.sys.Fs.read_text(path)?)?
+}
+
+pub fn save(l: Ledger) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir())?
+    let text = std.json.encode_pretty(l)
+    std.sys.Fs.write_atomic("${dir()}/links.json", std.bytes.of_str(text))?
+}

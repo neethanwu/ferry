@@ -1,0 +1,31 @@
+namespace ferry
+
+/// A session file on disk.
+pub struct Session {
+    id: str
+    path: str
+    /// Last change, in nanoseconds since 1970.
+    modified: i64
+}
+
+/// Whether process `pid` exists.
+pub fn alive(pid: u64) -> bool needs { std.sys.Process } {
+    try { std.sys.Process.kill(pid, 0)?; true } catch { e => e.code == std.os.EPERM }
+}
+
+/// `data` with every occurrence of the session id `old` replaced by `id`, which has the same length.
+pub fn rename(data: std.bytes.Bytes, old: str, id: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    let v = data.view_of()
+    let needle = std.bytes.of_str(old)
+    let at: u64 = 0
+    loop {
+        let hit = std.bytes.find(v, at, v.len(), needle)
+        if hit >= v.len() { break }
+        out.push_bytes(v[at..hit])
+        out.push_str(id)
+        at = hit + old.len
+    }
+    out.push_bytes(v[at..v.len()])
+    out
+}

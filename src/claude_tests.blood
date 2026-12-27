@@ -1,0 +1,115 @@
+namespace ferry.claude
+
+fn user(id: str, parent: str, text: str) -> str {
+    let up = if parent.len == 0 { "null" } else { "\"$parent\"" }
+    "{\"type\":\"user\",\"uuid\":\"$id\",\"parentUuid\":$up,\"message\":{\"role\":\"user\",\"content\":\"$text\"}}\n"
+}
+
+fn reply(id: str, parent: str, message: str, block: str) -> str {
+    "{\"type\":\"assistant\",\"uuid\":\"$id\",\"parentUuid\":\"$parent\",\"message\":{\"id\":\"$message\",\"role\":\"assistant\",\"content\":[$block]}}\n"
+}
+
+fn said(r: ferry.turn.Read) -> str {
+    let out: str = ""
+    for it in r.items {
+        out.push(match it.part {
+            .User { text } => "U:$text ",
+            .Agent { text } => "A:$text ",
+            .Call { id, .. } => "C:$id ",
+            .Result { id, .. } => "R:$id ",
+        })
+    }
+    out
+}
+
+fn load(log: str, from: u64, tip: str) -> ferry.turn.Read fails { std.sys.IoError } {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/s.jsonl", std.bytes.of_str(log))?
+        read("/s.jsonl", from, tip)?
+    }
+}
+
+test "folder names match Claude Code's" {
+    assert folder_of("/Users/me/My.app_v1") == "-Users-me-My-app-v1"
+    assert folder_of("/a/é") == "-a--"
+    assert folder_of("/a/😀") == "-a---"
+}
+
+test "an abandoned branch is not carried" {
+    let log = "${user("1", "", "one")}${user("2", "1", "undone")}${user("3", "1", "two")}"
+    assert said(load(log, 0, "")?) == "U:one U:two "
+}
+
+test "the resume pointer wins over later records of another branch" {
+    let log = "${user("1", "", "one")}${user("2", "1", "undone")}{\"type\":\"last-prompt\",\"leafUuid\":\"1\"}\n"
+    assert said(load(log, 0, "")?) == "U:one "
+}
+
+test "parallel calls that branch off the path are kept" {
+    let a = reply("2", "1", "m", "{\"type\":\"tool_use\",\"id\":\"a\",\"name\":\"X\",\"input\":{}}")
+    let b = reply("3", "2", "m", "{\"type\":\"tool_use\",\"id\":\"b\",\"name\":\"X\",\"input\":{}}")
+    let ra = "{\"type\":\"user\",\"uuid\":\"4\",\"parentUuid\":\"2\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"a\",\"content\":\"x\"}]}}\n"
+    let rb = "{\"type\":\"user\",\"uuid\":\"5\",\"parentUuid\":\"3\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"b\",\"content\":\"y\"}]}}\n"
+    let log = "${user("1", "", "one")}$a$b$ra$rb${user("6", "5", "two")}"
+    assert said(load(log, 0, "")?) == "U:one C:a R:a C:b R:b U:two "
+}
+
+const BOUND: str = "{\"type\":\"system\",\"subtype\":\"compact_boundary\",\"uuid\":\"b\",\"parentUuid\":null,\"logicalParentUuid\":\"2\",\"compactMetadata\":{\"preservedMessages\":{\"uuids\":[\"2\"]}}}\n"
+const SUMMARY: str = "{\"type\":\"user\",\"uuid\":\"s\",\"parentUuid\":\"b\",\"isCompactSummary\":true,\"message\":{\"role\":\"user\",\"content\":\"summary\"}}\n"
+
+test "after a compaction the summary, the kept messages and the rest are live" {
+    let log = "${user("1", "", "old")}${user("2", "1", "kept")}$BOUND$SUMMARY${user("3", "s", "new")}"
+    assert said(load(log, 0, "")?) == "U:summary U:kept U:new "
+}
+
+test "a compaction since the last switch adds no summary and loses no turn" {
+    let start = user("1", "", "old")
+    let log = "$start${user("2", "1", "kept")}$BOUND$SUMMARY${user("3", "s", "new")}"
+    let got = load(log, start.len, "1")?
+    assert said(got) == "U:kept U:new "
+    assert !got.rewound
+}
+
+test "rewinding past the last switch is noticed" {
+    let start = "${user("1", "", "one")}${user("2", "1", "two")}"
+    assert load("$start${user("3", "1", "other")}", start.len, "2")?.rewound
+    assert !load("$start${user("3", "2", "three")}", start.len, "2")?.rewound
+}
+
+test "injected context, placeholders and local commands are not conversation" {
+    let meta = "{\"type\":\"user\",\"uuid\":\"2\",\"parentUuid\":\"1\",\"isMeta\":true,\"message\":{\"content\":\"hidden\"}}\n"
+    let fake = "{\"type\":\"assistant\",\"uuid\":\"3\",\"parentUuid\":\"2\",\"message\":{\"id\":\"x\",\"model\":\"<synthetic>\",\"content\":[{\"type\":\"text\",\"text\":\"No response requested.\"}]}}\n"
+    let shell = user("4", "3", "<local-command-stdout>x</local-command-stdout>")
+    let slash = user("5", "4", "<command-name>/fix</command-name><command-args>it</command-args>")
+    assert said(load("${user("1", "", "one")}$meta$fake$shell$slash", 0, "")?) == "U:one U:/fix it "
+}
+
+test "a message typed while the agent worked is carried" {
+    let queued = "{\"type\":\"attachment\",\"uuid\":\"2\",\"parentUuid\":\"1\",\"attachment\":{\"type\":\"queued_command\",\"prompt\":\"also this\"}}\n"
+    assert said(load("${user("1", "", "one")}$queued", 0, "")?) == "U:one U:also this "
+}
+
+test "an unfinished last line waits for the next read" {
+    let whole = user("1", "", "one")
+    let got = load("$whole{\"type\":\"user\",\"uuid\":\"2\"", 0, "")?
+    assert said(got) == "U:one " && got.end == whole.len
+}
+
+test "written records read back the same" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let items: Vec<ferry.turn.Item> = [
+            ferry.turn.Item { at: "2026-01-02T03:04:05.000Z", offset: 0, id: "", part: .User { text: "say \"hi\"\n" } },
+            ferry.turn.Item { at: "", offset: 0, id: "", part: .Call { id: "c.1", name: "exec", args: "not json" } },
+            ferry.turn.Item { at: "", offset: 0, id: "", part: .Result { id: "c.1", text: "ok" } },
+            ferry.turn.Item { at: "", offset: 0, id: "", part: .Agent { text: "done" } },
+        ]
+        let out = std.bytes.Bytes.new()
+        let tip = write("/w", "id", "", items, "a note", "2026-01-02T03:04:06.000Z", mut out)?
+        std.sys.Fs.write("/s.jsonl", out.view_of().to_vec())?
+        let got = read("/s.jsonl", 0, "")?
+        assert said(got) == "U:say \"hi\"\n C:c_1 R:c_1 A:done "
+        assert got.tip == tip
+        // Nothing Ferry wrote counts as new.
+        assert read("/s.jsonl", out.len(), tip)?.items.len() == 0
+    }
+}

@@ -1,0 +1,322 @@
+/// Codex sessions: `~/.codex/sessions/YYYY/MM/DD/rollout-<time>-<id>.jsonl`.
+///
+/// `response_item` records are what the model sees and `event_msg` records are what the interface
+/// shows, so carried messages are written as both. A `compacted` record replaces everything before it.
+namespace ferry.codex
+
+/// The release the written records follow.
+const VERSION: str = "0.177.3"
+const COMPACTED: str = "\"type\":\"compacted\""
+
+pub fn home() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("CODEX_HOME") is .Some(d) { return d }
+    "${std.sys.Env.var("HOME") ?? ""}/.codex"
+}
+
+/// Resumable sessions started in `cwd`, newest first, at most `max`. Codex keeps every folder's
+/// sessions together, so this opens files from the newest back until it has enough.
+pub fn sessions(cwd: str, max: u64) -> Vec<ferry.Session> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let all: Vec<ferry.Session> = Vec.new()
+    let root = "${home()}/sessions"
+    let out: Vec<ferry.Session> = Vec.new()
+    if !std.sys.Fs.exists(root)? { return out }
+    walk(root, 3, mut all)?
+    all.sort_by { a, b => b.modified.cmp(a.modified) }
+    for s in all {
+        if out.len() >= max { break }
+        let line = ferry.tail.first_line(s.path)?
+        let mine = try { is_main(line.view_of(), cwd)? } catch { std.json.Bad => false }
+        if mine { out.push(ferry.Session { id: s.id.clone(), path: s.path.clone(), modified: s.modified }) }
+    }
+    out
+}
+
+fn walk(dir: str, depth: u64, mut out: Vec<ferry.Session>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(dir)? {
+        let path = "$dir/${e.name}"
+        if e.kind is .Dir && depth > 0 { walk(path, depth - 1, mut out)? }
+        if e.kind is .File && e.name.starts_with("rollout-") && e.name.ends_with(".jsonl") && e.name.len > 50 {
+            let id = e.name[e.name.len - 42..e.name.len - 6].clone()
+            out.push(ferry.Session { id, path: path.clone(), modified: std.sys.Fs.stat(path)?.modified.ns })
+        }
+    }
+}
+
+/// A conversation a person started here, not a sub-agent or a reviewer thread.
+fn is_main(line: [u8], cwd: str) -> bool fails { std.json.Bad } {
+    let p = std.json.Cursor.new(line).field("payload")?
+    if p.str_or("cwd", "")? != cwd { return false }
+    match p.opt_field("source")? { .Some(s) => !(s.kind()? is .Object), .None => true }
+}
+
+/// Reads the conversation. With `from` 0 that is the live part: what the last compaction retained
+/// and everything after. Otherwise it is what was said since offset `from`.
+pub fn read(path: str, from: u64, tip: str) -> ferry.turn.Read needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    let base = if from > 0 { from } else { ferry.tail.last_line_with(fd, size, COMPACTED)? ?? 0 }
+    let buf = ferry.tail.slice(fd, base, size - base)?
+    let data = buf.view_of()
+    let items: Vec<ferry.turn.Item> = Vec.new()
+    let rewound = false
+    let at: u64 = 0
+    let end: u64 = 0
+    while at < data.len() {
+        let nl = std.bytes.find_byte(data, at, data.len(), '\n')
+        if nl >= data.len() { break }
+        if nl > at {
+            let dropped = try { record(std.json.Cursor.new(data[at..nl]), base + at, from == 0, mut items)? } catch { std.json.Bad => 0 }
+            for _ in 0..dropped { if !drop_turn(mut items) && from > 0 { rewound = true } }
+        }
+        at = nl + 1
+        end = at
+    }
+    let (done, upto) = ferry.turn.settle(items, base + end)
+    let last = if done.len() > 0 { done[done.len() - 1].id.clone() } else { tip.clone() }
+    ferry.turn.Read { items: move done, end: upto, tip: last, rewound }
+}
+
+/// Removes the last user message and what followed it; false when there was none.
+fn drop_turn(mut items: Vec<ferry.turn.Item>) -> bool {
+    while items.len() > 0 {
+        let user = items[items.len() - 1].part is .User { .. }
+        items.truncate(items.len() - 1)
+        if user { return true }
+    }
+    false
+}
+
+/// Adds one record's items; returns how many turns it takes back.
+fn record(c: std.json.Cursor, offset: u64, fresh: bool, mut out: Vec<ferry.turn.Item>) -> u64 fails { std.json.Bad } {
+    let kind = c.str_or("type", "")?
+    if kind != "response_item" && kind != "event_msg" && kind != "compacted" { return 0 }
+    let at = c.str_or("timestamp", "")?
+    let p = c.field("payload")?
+    if kind == "event_msg" {
+        if p.str_or("type", "")? == "thread_rolled_back" { return p.u64_or("num_turns", 0)? }
+        return 0
+    }
+    if kind == "compacted" {
+        if fresh { retained(p, at, offset, mut out)? }
+        return 0
+    }
+    item(p, at, offset, mut out)?
+    0
+}
+
+fn item(p: std.json.Cursor, at: str, offset: u64, mut out: Vec<ferry.turn.Item>) fails { std.json.Bad } {
+    let t = p.str_or("type", "")?
+    let id = p.opt_str("id")? ?? ""
+    let call = p.opt_str("call_id")? ?? id.clone()
+    let part: ferry.turn.Part = if t == "message" {
+        let role = p.str_or("role", "")?
+        let text = if role == "assistant" { ferry.turn.text_of(p.field("content")?)? } else if role == "user" { typed(p)? } else { "" }
+        if text.len == 0 { return }
+        if role == "assistant" { ferry.turn.Part.Agent { text } } else { ferry.turn.Part.User { text } }
+    } else if t == "function_call" {
+        ferry.turn.Part.Call { id: call, name: p.str_or("name", "tool")?, args: p.str_or("arguments", "{}")? }
+    } else if t == "custom_tool_call" {
+        ferry.turn.Part.Call { id: call, name: p.str_or("name", "tool")?, args: p.str_or("input", "")? }
+    } else if t == "function_call_output" || t == "custom_tool_call_output" {
+        let text = match p.opt_field("output")? { .Some(o) => ferry.turn.text_of(o)?, .None => "" }
+        ferry.turn.Part.Result { id: call, text }
+    } else { return }
+    out.push(ferry.turn.Item { at: at.clone(), offset, id, part })
+}
+
+/// The parts of a user message the user wrote. Codex labels each part; older logs have no labels and
+/// are recognised by how the injected text begins.
+fn typed(p: std.json.Cursor) -> str fails { std.json.Bad } {
+    let kinds: Vec<str> = Vec.new()
+    if p.opt_field("internal_chat_message_metadata_passthrough")? is .Some(m) {
+        if m.opt_field("content_item_kinds")? is .Some(k) {
+            let it = k
+            while it.next_elem()? is .Some(e) { kinds.push(e.as_str()?) }
+        }
+    }
+    let text: str = ""
+    let it = p.field("content")?
+    let i: u64 = 0
+    while it.next_elem()? is .Some(b) {
+        let t = b.str_or("text", "[ferry: an image was not carried over]")?
+        let own = if i < kinds.len() { kinds[i].starts_with("user.") } else { !injected(t) }
+        i += 1
+        if !own { continue }
+        if text.len > 0 { text.push("\n") }
+        text.push(t)
+    }
+    text
+}
+
+fn injected(t: str) -> bool {
+    for p in ["# AGENTS.md instructions", "<environment_context>", "<user_instructions>", "<turn_aborted>", "<permissions", "<skill>"] {
+        if t.starts_with(p) { return true }
+    }
+    false
+}
+
+struct Kept { order: u64, user: bool, text: str }
+
+/// What a compaction kept in readable form. Its own summary is encrypted for OpenAI's models, so the
+/// messages it retained stand in for it.
+fn retained(p: std.json.Cursor, at: str, offset: u64, mut out: Vec<ferry.turn.Item>) fails { std.json.Bad } {
+    let summary = p.opt_str("message")? ?? ""
+    if summary.len > 0 { out.push(ferry.turn.Item { at: at.clone(), offset, id: "", part: .User { text: summary } }) }
+    let found = false
+    if p.opt_field("retained_context")? is .Some(r) {
+        let all: Vec<Kept> = Vec.new()
+        for user in [true, false] {
+            if r.opt_field(if user { "user_messages" } else { "assistant_messages" })? is .Some(list) {
+                let it = list
+                while it.next_elem()? is .Some(m) {
+                    all.push(Kept { order: m.u64_or("order", 0)?, user, text: m.str_or("text", "")? })
+                }
+            }
+        }
+        all.sort_by { a, b => a.order.cmp(b.order) }
+        for k in all {
+            if k.text.len == 0 { continue }
+            found = true
+            let part: ferry.turn.Part = if k.user { .User { text: k.text.clone() } } else { .Agent { text: k.text.clone() } }
+            out.push(ferry.turn.Item { at: at.clone(), offset, id: "", part })
+        }
+    }
+    if found { return }
+    if p.opt_field("replacement_history")? is .Some(h) {
+        let it = h
+        while it.next_elem()? is .Some(m) { item(m, at, offset, mut out)? }
+    }
+}
+
+/// True while Codex holds the session's writer lock.
+pub fn is_open(id: str) -> bool needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let path = "${home()}/thread-writer-locks/$id.lock"
+    if !std.sys.Fs.exists(path)? { return false }
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        std.sys.Fs.lock(fd, .Unlock)?
+        false
+    } catch { e => if e.kind is .WouldBlock { true } else { fail e } }
+}
+
+/// The live part of the session at `path`, byte for byte, as a new session `id`.
+pub fn copy(path: str, old: str, id: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    let start = ferry.tail.last_line_with(fd, size, COMPACTED)? ?? 0
+    let whole = std.bytes.Bytes.new()
+    if start > 0 {
+        whole.push_bytes(ferry.tail.first_line(path)?.view_of())
+        whole.push_str("\n")
+    }
+    whole.push_bytes(ferry.tail.slice(fd, start, size - start)?.view_of())
+    ferry.rename(whole, old, id)
+}
+
+/// Number for the next record, or `.None` for logs from before Codex numbered them.
+pub fn next_ordinal(path: str) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    let at = ferry.tail.last_line_with(fd, size, "\"ordinal\":")? ?? return .None
+    let buf = ferry.tail.slice(fd, at, size - at)?
+    let v = buf.view_of()
+    let end = std.num.min(std.bytes.find_byte(v, 0, v.len(), '\n'), v.len())
+    try {
+        match std.json.Cursor.new(v[0..end]).opt_u64("ordinal")? { .Some(n) => .Some(n + 1), .None => .None }
+    } catch { std.json.Bad => .None }
+}
+
+/// The provider new sessions use: Codex refuses to resume a session that names another one.
+pub fn provider() -> str needs { std.sys.Fs, std.sys.Env } {
+    let text = std.sys.Fs.read_text("${home()}/config.toml") catch { _ => return "openai" }
+    for raw in std.text.lines(text) {
+        let l = std.text.trim(raw)
+        if l.starts_with("[") { break }
+        if !l.starts_with("model_provider") { continue }
+        let a = std.text.find(l, "\"") catch { NotFound => continue }
+        let b = std.text.find_from(l, "\"", a + 1) catch { NotFound => continue }
+        if std.text.trim(l[14..a]) == "=" { return l[a + 1..b].clone() }
+    }
+    "openai"
+}
+
+pub fn path_for(id: str, now: str) -> str needs { std.sys.Env } {
+    let stamp = std.text.replace(now, ":", "-")[0..19].clone()
+    "${home()}/sessions/${now[0..4]}/${now[5..7]}/${now[8..10]}/rollout-$stamp-$id.jsonl"
+}
+
+struct Out {
+    ordinal: Option<u64>
+    bytes: std.bytes.Bytes
+}
+
+fn emit(mut o: Out, at: str, kind: str, payload: str) {
+    o.bytes.push_str("{\"timestamp\":${ferry.turn.quoted(at)}")
+    if o.ordinal is .Some(n) {
+        o.bytes.push_str(",\"ordinal\":$n")
+        o.ordinal = .Some(n + 1)
+    }
+    o.bytes.push_str(",\"type\":\"$kind\",\"payload\":$payload}\n")
+}
+
+/// The first record of a new session.
+pub fn header(id: str, cwd: str, provider: str, now: str) -> std.bytes.Bytes {
+    let o = Out { ordinal: .Some(0), bytes: std.bytes.Bytes.new() }
+    emit(mut o, now, "session_meta", "{\"id\":\"$id\",\"session_id\":\"$id\",\"timestamp\":\"$now\",\"cwd\":${ferry.turn.quoted(cwd)},\"originator\":\"ferry\",\"cli_version\":\"$VERSION\",\"source\":\"cli\",\"thread_source\":\"user\",\"model_provider\":${ferry.turn.quoted(provider)},\"history_mode\":\"paginated\"}")
+    o.bytes
+}
+
+/// Records for `items`, one Codex turn per user message. `note` goes last as developer context,
+/// which the model sees and the transcript view hides.
+pub fn write(id: str, ordinal: Option<u64>, items: Vec<ferry.turn.Item>, note: str, now: str) -> std.bytes.Bytes needs { std.sys.Random } fails { std.os.Errno } {
+    let o = Out { ordinal, bytes: std.bytes.Bytes.new() }
+    let turn: str = ""
+    let said: str = ""
+    let secs = match (try std.time.parse_rfc3339(now)) { .Ok(t) => t.ns / 1_000_000_000, .Err(_) => 0 }
+    for it in items {
+        let at = if it.at.len > 0 { it.at.clone() } else { now.clone() }
+        if it.part is .User { .. } || turn.len == 0 {
+            if turn.len > 0 { finish(mut o, at, turn, said, secs) }
+            turn = std.Uuid.v4()?.text()
+            said = ""
+            emit(mut o, at, "event_msg", "{\"type\":\"task_started\",\"turn_id\":\"$turn\",\"started_at\":$secs,\"collaboration_mode_kind\":\"default\"}")
+        }
+        match it.part {
+            .User { text } => {
+                message(mut o, at, id, turn, "user", text)?
+            }
+            .Agent { text } => {
+                message(mut o, at, id, turn, "assistant", text)?
+                said = text.clone()
+            }
+            .Call { id: call, name, args } => emit(mut o, at, "response_item", "{\"type\":\"function_call\",\"name\":\"${ferry.turn.token(name, 64)}\",\"arguments\":${ferry.turn.quoted(args)},\"call_id\":\"${ferry.turn.token(call, 64)}\"}"),
+            .Result { id: call, text } => emit(mut o, at, "response_item", "{\"type\":\"function_call_output\",\"call_id\":\"${ferry.turn.token(call, 64)}\",\"output\":${ferry.turn.quoted(text)}}"),
+        }
+    }
+    if note.len > 0 {
+        emit(mut o, now, "response_item", "{\"type\":\"message\",\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":${ferry.turn.quoted(note)}}]}")
+    }
+    if turn.len > 0 { finish(mut o, now, turn, said, secs) }
+    o.bytes
+}
+
+fn finish(mut o: Out, at: str, turn: str, said: str, secs: i64) {
+    emit(mut o, at, "event_msg", "{\"type\":\"task_complete\",\"turn_id\":\"$turn\",\"last_agent_message\":${if said.len > 0 { ferry.turn.quoted(said) } else { "null" }},\"started_at\":$secs,\"completed_at\":$secs}")
+}
+
+fn message(mut o: Out, at: str, thread: str, turn: str, role: str, text: str) needs { std.sys.Random } fails { std.os.Errno } {
+    let q = ferry.turn.quoted(text)
+    let ms = match (try std.time.parse_rfc3339(at)) { .Ok(t) => t.ns / 1_000_000, .Err(_) => 0 }
+    let id = "msg_${std.Uuid.v4()?.text()}"
+    let user = role == "user"
+    let part = if user { "input_text" } else { "output_text" }
+    emit(mut o, at, "response_item", "{\"type\":\"message\",\"id\":\"$id\",\"role\":\"$role\",\"content\":[{\"type\":\"$part\",\"text\":$q}]}")
+    let shown = if user { "{\"type\":\"UserMessage\",\"id\":\"$id\",\"content\":[{\"type\":\"text\",\"text\":$q,\"text_elements\":[]}]}" }
+        else { "{\"type\":\"AgentMessage\",\"id\":\"$id\",\"content\":[{\"type\":\"Text\",\"text\":$q}]}" }
+    emit(mut o, at, "event_msg", "{\"type\":\"item_completed\",\"thread_id\":\"$thread\",\"turn_id\":\"$turn\",\"item\":$shown,\"started_at_ms\":$ms,\"completed_at_ms\":$ms}")
+}

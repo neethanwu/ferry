@@ -1,0 +1,74 @@
+namespace ferry.turn
+
+fn at(offset: u64, part: Part) -> Item { Item { at: "", offset, id: "r$offset", part: part.clone() } }
+fn call(id: str) -> Part { .Call { id: id.clone(), name: "Bash", args: "{}" } }
+fn result(id: str) -> Part { .Result { id: id.clone(), text: "out-$id" } }
+
+test "results move next to their calls" {
+    let (got, end) = settle([at(0, .User { text: "go" }), at(1, call("a")), at(2, call("b")), at(3, result("b")), at(4, result("a"))], 9)
+    assert end == 9
+    assert got.len() == 5
+    assert got[1].part == call("a") && got[2].part == result("a")
+    assert got[3].part == call("b") && got[4].part == result("b")
+}
+
+test "a call still running holds back everything after it" {
+    let (got, end) = settle([at(0, .User { text: "go" }), at(10, call("a")), at(20, call("b")), at(30, result("b"))], 40)
+    assert end == 10
+    assert got.len() == 1
+    // Also when the read starts with it, as it does after the first switch.
+    let (none, again) = settle([at(10, call("a"))], 40)
+    assert again == 10 && none.len() == 0
+}
+
+test "a call the user interrupted gets a stand-in result" {
+    let (got, end) = settle([at(0, call("a")), at(1, .User { text: "stop" })], 5)
+    assert end == 5
+    assert got.len() == 3
+    assert got[1].part == .Result { id: "a", text: NO_RESULT.clone() }
+}
+
+test "a result without a call is dropped" {
+    let (got, _) = settle([at(0, result("a")), at(1, .User { text: "hi" })], 5)
+    assert got.len() == 1
+}
+
+test "shortening keeps both ends and whole characters" {
+    let text: str = ""
+    for _ in 0..500 { text.push("héé") }
+    let cut = shorten("START${text}END", 100)
+    assert cut.starts_with("START") && cut.ends_with("END")
+    assert cut.len < 160
+    assert shorten("short", 100) == "short"
+}
+
+test "long arguments stay valid JSON" {
+    let big: str = ""
+    for _ in 0..20_000 { big.push("\"") }
+    let got = trim([at(0, .Call { id: "a", name: "Write", args: "{\"text\":${quoted(big)}}" })])
+    match got[0].part {
+        .Call { args, .. } => {
+            let bytes = std.bytes.of_str(args)
+            assert std.json.Cursor.new(bytes.view_of()).str_or("ferry_trimmed", "")?.len > 0
+            assert args.len < 40_000
+        }
+        _ => assert false,
+    }
+}
+
+test "the budget cuts at a user message and keeps the newest" {
+    let items: Vec<Item> = [
+        at(0, .User { text: "0123456789" }), at(1, .Agent { text: "0123456789" }),
+        at(2, .User { text: "0123456789" }), at(3, .Agent { text: "0123456789" }),
+    ]
+    assert fit(items, 1_000) == 0
+    assert fit(items, 25) == 2
+    // One turn over the budget is still carried.
+    assert fit(items, 5) == 2
+}
+
+test "names and ids are safe for both vendors" {
+    assert token("mcp.tool/x", 64) == "mcp_tool_x"
+    assert token("aaaabbbb", 4) == "bbbb"
+    assert token("", 4) == "tool"
+}

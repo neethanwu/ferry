@@ -1,0 +1,162 @@
+/// The agent-neutral conversation: what a reader produces and a writer consumes.
+namespace ferry.turn
+
+@derive(Eq, Show)
+pub enum Part {
+    User { text: str }
+    Agent { text: str }
+    /// `args` is the JSON text of the arguments, an object whenever the source had one.
+    Call { id: str, name: str, args: str }
+    Result { id: str, text: str }
+}
+
+@derive(Eq, Show)
+pub struct Item {
+    /// RFC 3339 time the source recorded.
+    at: str
+    /// Byte offset of the source record, so a cut can be mapped back to the file.
+    offset: u64
+    /// The source's own id for the record, when it has one.
+    id: str
+    part: Part
+}
+
+/// What a reader found.
+pub struct Read {
+    items: Vec<Item>
+    /// Everything before this offset is accounted for; the next read starts here.
+    end: u64
+    /// Id of the last settled record, or the previous tip when nothing new was found.
+    tip: str
+    /// The conversation no longer continues from the point asked for (it was rewound).
+    rewound: bool
+}
+
+const NO_RESULT: str = "[ferry: the call was interrupted, no result was recorded]"
+
+/// Places every result right after its call, which both vendors' APIs accept, and drops results
+/// without a call. A call still waiting for its result ends the read there, so a session that is
+/// busy is carried up to its last settled point and the rest follows on the next read.
+pub fn settle(items: Vec<Item>, size: u64) -> (Vec<Item>, u64) {
+    let results: std.Map<str, str> = std.Map.new()
+    // Calls before this index had a user message after them.
+    let closed: u64 = 0
+    for i in 0..items.len() {
+        match items[i].part {
+            .Result { id, text } => results.insert(id.clone(), text.clone()),
+            .User { .. } => { closed = i },
+            _ => {},
+        }
+    }
+    let out: Vec<Item> = Vec.new()
+    for i in 0..items.len() {
+        let it = items[i]
+        match it.part {
+            .Result { .. } => {},
+            .Call { id, .. } => {
+                let found = results.get_view_str(id)
+                if found is .None && i >= closed { return (move out, it.offset) }
+                let text: str = match found { .Some(t) => t.to_owned(), .None => NO_RESULT.clone() }
+                out.push(it.clone())
+                out.push(Item { at: it.at.clone(), offset: it.offset, id: it.id.clone(), part: Part.Result { id: id.clone(), text } })
+            }
+            _ => out.push(it.clone()),
+        }
+    }
+    (move out, size)
+}
+
+/// `s` cut to about `max` bytes, keeping its head and its tail.
+pub fn shorten(s: str, max: u64) -> str {
+    if s.len <= max { return s.clone() }
+    let head = std.text.floor_char_boundary(s, max / 4 * 3)
+    let tail = std.text.floor_char_boundary(s, s.len - max / 4)
+    let cut = tail - head
+    "${s[0..head]}\n[ferry: $cut bytes trimmed]\n${s[tail..s.len]}"
+}
+
+const RECENT: u64 = 40
+const RECENT_MAX: u64 = 16_384
+const OLD_MAX: u64 = 1_024
+
+/// Shortens tool traffic: the last `RECENT` calls and results keep up to 16 KiB each, older ones 1 KiB.
+/// What people and agents said is never shortened.
+pub fn trim(items: Vec<Item>) -> Vec<Item> {
+    let tools: u64 = 0
+    for it in items { if is_tool(it.part) { tools += 1 } }
+    let out: Vec<Item> = Vec.with_capacity(items.len())
+    let seen: u64 = 0
+    for it in items {
+        if is_tool(it.part) { seen += 1 }
+        let max = if tools - seen < RECENT { RECENT_MAX } else { OLD_MAX }
+        let part: Part = match it.part {
+            .Result { id, text } => Part.Result { id: id.clone(), text: shorten(text, max) },
+            .Call { id, name, args } => Part.Call {
+                id: id.clone(),
+                name: name.clone(),
+                args: if args.len <= max { args.clone() } else { "{\"ferry_trimmed\":${quoted(shorten(args, max))}}" },
+            },
+            p => p.clone(),
+        }
+        out.push(Item { at: it.at.clone(), offset: it.offset, id: it.id.clone(), part })
+    }
+    out
+}
+
+fn is_tool(p: Part) -> bool { p is .Call { .. } || p is .Result { .. } }
+
+fn weight(p: Part) -> u64 {
+    match p {
+        .User { text } => text.len,
+        .Agent { text } => text.len,
+        .Call { args, .. } => args.len + 64,
+        .Result { text, .. } => text.len + 64,
+    }
+}
+
+/// Index of the first item to carry so the total stays near `budget` bytes. The cut falls on a user
+/// message, so a call is never separated from its result.
+pub fn fit(items: Vec<Item>, budget: u64) -> u64 {
+    let total: u64 = 0
+    let first = items.len()
+    let i = items.len()
+    while i > 0 {
+        i -= 1
+        total += weight(items[i].part)
+        if total > budget && first < items.len() { return first }
+        if items[i].part is .User { .. } { first = i }
+    }
+    0
+}
+
+/// `s` as a JSON string literal.
+pub fn quoted(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str(mut b, s)
+    b.to_str() catch { std.Malformed { .. } => "\"\"" }
+}
+
+/// `s` limited to the characters and length both vendors accept in tool names and call ids.
+pub fn token(s: str, max: u64) -> str {
+    let out: str = ""
+    for i in 0..s.len {
+        let b = std.text.byte(s, i)
+        out.push_byte(if std.text.is_ascii_alnum(b) || b == '_' || b == '-' { b } else { '_' })
+    }
+    // Ids differ at the end, so a long one keeps its tail.
+    if out.len > max { return out[out.len - max..out.len].clone() }
+    if out.len == 0 { "tool" } else { out }
+}
+
+/// Unescaped text content: a string, or a list of blocks.
+pub fn text_of(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    if c.kind()? is .Str { return c.as_str()? }
+    let text: str = ""
+    if !(c.kind()? is .Array) { return text }
+    let it = c
+    while it.next_elem()? is .Some(b) {
+        if text.len > 0 { text.push("\n") }
+        text.push(b.str_or("text", "[ferry: an image or file was not carried over]")?)
+    }
+    text
+}

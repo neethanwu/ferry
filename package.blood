@@ -1,0 +1,11 @@
+/// `ferry`: continue one coding-agent conversation in another agent.
+Package {
+    name: "ferry"
+    version: "0.1.0"
+    src: "src"
+    entry: "ferry.main"
+    // `execve`, so the agent replaces ferry and owns the terminal.
+    ffi: Ffi {}
+    toolchain: "0.0.24"
+    caps: [.Fs, .Env, .Stdio, .Process, .Clock, .Random]
+}

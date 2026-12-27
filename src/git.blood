@@ -1,0 +1,43 @@
+/// What the working tree looks like now, for the agent that takes over.
+namespace ferry.git
+
+fn git(cwd: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    let out = std.sys.Process.run(cmd) catch { _ => return .None }
+    .Some(std.text.trim_end(out.stdout).clone())
+}
+
+/// The checked-out commit, or empty outside a repository.
+pub fn head(cwd: str) -> str needs { std.sys.Process } {
+    git(cwd, ["rev-parse", "--verify", "-q", "HEAD"]) ?? ""
+}
+
+const MAX_LINES: u64 = 30
+
+fn listed(text: str) -> str {
+    let out: str = ""
+    let n: u64 = 0
+    for l in std.text.lines(text) {
+        n += 1
+        if n <= MAX_LINES { out.push("\n  $l") }
+    }
+    if n > MAX_LINES { out.push("\n  ... and ${n - MAX_LINES} more") }
+    out
+}
+
+/// Branch, commits made since `before` and uncommitted files. Empty outside a repository.
+pub fn describe(cwd: str, before: str) -> str needs { std.sys.Process } {
+    let branch = match git(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]) { .Some(b) => b, .None => return "" }
+    let now = head(cwd)
+    let short = if now.len > 9 { now[0..9].clone() } else { now.clone() }
+    let out = "Git: on $branch at $short."
+    if before.len > 0 && before != now {
+        let log = git(cwd, ["log", "--oneline", "--no-decorate", "-n", "200", "$before..$now"]) ?? ""
+        out.push(if log.len > 0 { "\nCommits since the last switch:${listed(log)}" } else { "\nThe checked-out commit changed since the last switch." })
+    }
+    let dirty = git(cwd, ["status", "--short"]) ?? ""
+    out.push(if dirty.len > 0 { "\nUncommitted changes:${listed(dirty)}" } else { "\nNo uncommitted changes." })
+    out
+}

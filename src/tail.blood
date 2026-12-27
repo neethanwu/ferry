@@ -1,0 +1,83 @@
+/// Reading long append-only logs from the end.
+namespace ferry.tail
+
+const CHUNK: u64 = 4_194_304
+
+/// Reads `len` bytes at `at`, or fewer when the file ends first.
+pub fn slice(fd: std.os.Fd, at: u64, len: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let into = std.bytes.Bytes.new()
+    let done: u64 = 0
+    while done < len {
+        let n = std.sys.Fs.read_at(fd, at + done, len - done, mut into)?
+        if n == 0 { break }
+        done += n
+    }
+    into
+}
+
+/// Offset of the last line before `end` that contains `needle`.
+pub fn last_line_with(fd: std.os.Fd, end: u64, needle: str) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = std.sys.Fs.size(fd)?
+    let to = end
+    while to > 0 {
+        let from = if to > CHUNK { to - CHUNK } else { 0 }
+        // Overlap the next chunk so a needle on the seam is seen.
+        let stop = std.num.min(std.num.min(to + needle.len, end), size)
+        let buf = slice(fd, from, stop - from)?
+        if std.bytes.rfind(buf.view_of(), std.bytes.of_str(needle)) is .Some(hit) {
+            return .Some(line_start(fd, from + hit)?)
+        }
+        to = from
+    }
+    .None
+}
+
+/// Offset of the start of the line holding byte `at`.
+pub fn line_start(fd: std.os.Fd, at: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let to = at
+    while to > 0 {
+        let from = if to > 65_536 { to - 65_536 } else { 0 }
+        let buf = slice(fd, from, to - from)?
+        if std.bytes.rfind_byte(buf.view_of(), '\n') is .Some(nl) { return from + nl + 1 }
+        to = from
+    }
+    0
+}
+
+/// The first line of the file, without its newline.
+pub fn first_line(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let want: u64 = 65_536
+    loop {
+        let buf = slice(fd, 0, want)?
+        let n = buf.len()
+        let nl = std.bytes.find_byte(buf.view_of(), 0, n, '\n')
+        if nl < n || n < want {
+            buf.truncate(std.num.min(nl, n))
+            return buf
+        }
+        want *= 4
+    }
+}
+
+/// Adds `bytes` to the end of `path` in one write, first closing a line a crash left open.
+pub fn append(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let open_line = {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let size = std.sys.Fs.size(fd)?
+        size > 0 && slice(fd, size - 1, 1)?.view_of()[0] != '\n'
+    }
+    let whole = std.bytes.Bytes.new()
+    if open_line { whole.push_str("\n") }
+    whole.push_bytes(bytes)
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, whole.view_of())?
+    std.sys.Fs.sync(fd, .Ordered)?
+}
+
+pub fn size_of(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat(path)?.len
+}

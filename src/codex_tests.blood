@@ -1,0 +1,76 @@
+namespace ferry.codex
+
+fn logged(role: str, text: str) -> str {
+    "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"$role\",\"content\":[{\"type\":\"text\",\"text\":\"$text\"}]}}\n"
+}
+
+fn said(log: str, from: u64) -> str fails { std.sys.IoError } {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/s.jsonl", std.bytes.of_str(log))?
+        let out: str = ""
+        for it in read("/s.jsonl", from, "")?.items {
+            out.push(match it.part {
+                .User { text } => "U:$text ",
+                .Agent { text } => "A:$text ",
+                .Call { name, .. } => "C:$name ",
+                .Result { text, .. } => "R:$text ",
+            })
+        }
+        out
+    }
+}
+
+test "only what the user wrote is taken from user messages" {
+    let labelled = "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"text\":\"rules\"},{\"text\":\"mine\"}],\"internal_chat_message_metadata_passthrough\":{\"content_item_kinds\":[\"agents_md.instructions\",\"user.text\"]}}}\n"
+    let log = "${logged("user", "<environment_context>x")}${logged("developer", "hidden")}$labelled${logged("assistant", "ok")}"
+    assert said(log, 0)? == "U:mine A:ok "
+}
+
+const BACK: str = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"thread_rolled_back\",\"num_turns\":1}}\n"
+
+test "turns the user took back are dropped" {
+    let log = "${logged("user", "one")}${logged("assistant", "1")}${logged("user", "two")}${logged("assistant", "2")}$BACK${logged("user", "three")}"
+    assert said(log, 0)? == "U:one A:1 U:three "
+}
+
+test "taking back a turn that was already carried is noticed" {
+    let start = logged("user", "one")
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/s.jsonl", std.bytes.of_str("$start$BACK"))?
+        assert read("/s.jsonl", start.len, "")?.rewound
+    }
+}
+
+test "a compaction leaves the messages it retained, in order" {
+    let cut = "{\"type\":\"compacted\",\"payload\":{\"message\":\"\",\"retained_context\":{\"user_messages\":[{\"order\":0,\"text\":\"a\"},{\"order\":2,\"text\":\"c\"}],\"assistant_messages\":[{\"order\":1,\"text\":\"b\"}]}}}\n"
+    let log = "${logged("user", "gone")}$cut${logged("user", "new")}"
+    assert said(log, 0)? == "U:a A:b U:c U:new "
+    // Read as an addition, the compaction itself adds nothing.
+    assert said(log, 1)? == "U:new "
+}
+
+test "written records read back the same" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let items: Vec<ferry.turn.Item> = [
+            ferry.turn.Item { at: "", offset: 0, id: "", part: .User { text: "go" } },
+            ferry.turn.Item { at: "", offset: 0, id: "", part: .Call { id: "toolu_1", name: "Bash", args: "{\"command\":\"ls\"}" } },
+            ferry.turn.Item { at: "", offset: 0, id: "", part: .Result { id: "toolu_1", text: "a\nb" } },
+            ferry.turn.Item { at: "", offset: 0, id: "", part: .Agent { text: "done" } },
+        ]
+        let out = header("id", "/w", "openai", "2026-01-02T03:04:05.000Z")
+        out.push_bytes(write("id", .Some(1), items, "a note", "2026-01-02T03:04:05.000Z")?.view_of())
+        std.sys.Fs.write("/s.jsonl", out.view_of().to_vec())?
+        let got = read("/s.jsonl", 0, "")?
+        assert got.items.len() == 4
+        assert got.items[1].part == .Call { id: "toolu_1", name: "Bash", args: "{\"command\":\"ls\"}" }
+        assert got.items[2].part == .Result { id: "toolu_1", text: "a\nb" }
+        assert got.end == out.len()
+        assert next_ordinal("/s.jsonl")? is .Some(10)
+    }
+}
+
+test "a new session lands in the folder of its day" {
+    provide { std.sys.Env.Empty } {
+        assert path_for("ID", "2026-01-02T03:04:05.678Z") == "/.codex/sessions/2026/01/02/rollout-2026-01-02T03-04-05-ID.jsonl"
+    }
+}

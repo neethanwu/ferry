@@ -1,0 +1,360 @@
+#!/usr/bin/env python3
+"""Replays switches between the real `claude` and `codex` programs.
+
+Both run against a local stand-in for their model APIs and against empty home folders, so this needs
+no account and never touches your own sessions. Every check looks at what the program actually sent
+to the model.
+
+usage: tests/replay.py [path/to/ferry]
+"""
+import fcntl
+import hashlib
+import http.server
+import json
+import os
+import re
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
+FERRY = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "build/ferry")
+
+
+def sse(events):
+    return b"".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n".encode() for e in events)
+
+
+def anthropic(model, block):
+    start = {**block, **({"text": ""} if block["type"] == "text" else {"input": {}})}
+    delta = ({"type": "text_delta", "text": block["text"]} if block["type"] == "text"
+             else {"type": "input_json_delta", "partial_json": json.dumps(block["input"])})
+    stop = "end_turn" if block["type"] == "text" else "tool_use"
+    head = {"id": "msg_" + os.urandom(6).hex(), "type": "message", "role": "assistant", "model": model, "content": [],
+            "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 5, "output_tokens": 1}}
+    return head, stop, sse([
+        {"type": "message_start", "message": head},
+        {"type": "content_block_start", "index": 0, "content_block": start},
+        {"type": "content_block_delta", "index": 0, "delta": delta},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None}, "usage": {"output_tokens": 3}},
+        {"type": "message_stop"},
+    ])
+
+
+def openai(model, item):
+    done = {"id": "resp_1", "object": "response", "status": "completed", "model": model, "output": [item],
+            "usage": {"input_tokens": 5, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 3,
+                      "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": 8}}
+    return sse([
+        {"type": "response.created", "response": {**done, "status": "in_progress", "output": []}},
+        {"type": "response.output_item.added", "output_index": 0, "item": item},
+        {"type": "response.output_item.done", "output_index": 0, "item": item},
+        {"type": "response.completed", "response": done},
+    ])
+
+
+def last_said(items):
+    """The newest input that is not injected context, to decide what to answer."""
+    return next((json.dumps(i) for i in reversed(items) if i.get("role") not in ("system", "developer")), "")
+
+
+class Api(http.server.BaseHTTPRequestHandler):
+    """Answers `reply to <last word>`, or asks for a tool when the prompt says USE-TOOL."""
+
+    def log_message(self, *_):
+        pass
+
+    def send(self, body, kind="application/json"):
+        self.send_response(200)
+        self.send_header("content-type", kind)
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self.send(b'{"data":[],"models":[]}')
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers.get("content-length") or 0)) or b"{}")
+        path = self.path.split("?")[0]
+        if path.endswith("/count_tokens"):
+            return self.send(b'{"input_tokens":10}')
+        self.server.seen.append(body)
+        items = body.get("messages") or body.get("input") or []
+        last = last_said(items)
+        words = re.findall(r"SAY-\w+", last)
+        text = f"reply to {words[-1] if words else 'nothing'}"
+        tool = "USE-TOOL" in last and "tool_result" not in last and "call_output" not in last
+        if path.endswith("/messages"):
+            block = ({"type": "tool_use", "id": "toolu_" + os.urandom(6).hex(), "name": "Bash",
+                      "input": {"command": "echo tool-says-hi", "description": "greet"}} if tool else {"type": "text", "text": text})
+            head, stop, stream = anthropic(body.get("model"), block)
+            if body.get("stream"):
+                return self.send(stream, "text/event-stream")
+            return self.send(json.dumps({**head, "content": [block], "stop_reason": stop}).encode())
+        if path.endswith("/responses"):
+            item = ({"type": "function_call", "id": "fc_1", "call_id": "call_" + os.urandom(6).hex(), "name": "made_up_tool", "arguments": '{"q":1}'} if tool
+                    else {"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+                          "content": [{"type": "output_text", "text": text, "annotations": []}]})
+            return self.send(openai(body.get("model"), item), "text/event-stream")
+        self.send(b"{}")
+
+
+class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+
+
+class World:
+    """One folder, two empty agent homes and one stand-in API."""
+
+    def __init__(self, name):
+        self.name = name
+        self.dir = os.path.realpath(tempfile.mkdtemp(prefix="ferry-replay-"))
+        self.work = f"{self.dir}/work folder.v1"
+        os.makedirs(self.work)
+        os.makedirs(f"{self.dir}/codex")
+        self.api = Server(("127.0.0.1", 0), Api)
+        self.api.seen = []
+        threading.Thread(target=self.api.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{self.api.server_address[1]}"
+        with open(f"{self.dir}/codex/config.toml", "w") as f:
+            f.write(f'model = "gpt-5"\nmodel_provider = "stand-in"\n[model_providers.stand-in]\nname = "stand-in"\n'
+                    f'base_url = "{url}/v1"\nwire_api = "responses"\n')
+        keep = {k: os.environ[k] for k in ("PATH", "TMPDIR", "LANG", "USER") if k in os.environ}
+        self.env = {**keep, "HOME": self.dir, "CLAUDE_CONFIG_DIR": f"{self.dir}/claude", "CODEX_HOME": f"{self.dir}/codex",
+                    "FERRY_HOME": f"{self.dir}/ferry", "ANTHROPIC_BASE_URL": url, "ANTHROPIC_API_KEY": "none",
+                    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1"}
+        self.git("init", "-q")
+        self.git("commit", "-q", "--allow-empty", "-m", "first commit")
+
+    def git(self, *args):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args], cwd=self.work, env=self.env, check=True)
+
+    def sh(self, *args):
+        r = subprocess.run(args, cwd=self.work, env=self.env, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+        return r.returncode, r.stdout, r.stderr
+
+    def claude(self, prompt, resume=None):
+        code, out, err = self.sh("claude", "-p", "--allowedTools", "Bash(echo:*)", *(["--resume", resume] if resume else []), "--", prompt)
+        assert code == 0, f"claude failed: {out[-400:]} {err[-400:]}"
+        return self.sent("messages")
+
+    def codex(self, prompt, resume=None):
+        args = ["resume", resume] if resume else []
+        code, out, err = self.sh("codex", "exec", "--skip-git-repo-check", *args, prompt)
+        assert code == 0, f"codex failed: {out[-400:]} {err[-900:]}"
+        return self.sent("input")
+
+    def sent(self, key):
+        """The conversation in the newest request that holds one."""
+        return next(json.dumps(b[key]) for b in reversed(self.api.seen) if len(b.get(key) or []) > 0 and "SAY-" in json.dumps(b[key]))
+
+    def ferry(self, *args, ok=True):
+        code, out, err = self.sh(FERRY, *args)
+        assert (code == 0) == ok, f"ferry {args} exited {code}: {out} {err}"
+        found = re.search(r"Open it with: (?:codex resume|claude --resume) (\S+)", out)
+        return (found.group(1) if found else None), out + err
+
+    def logs(self, agent):
+        root = f"{self.dir}/{'claude/projects' if agent == 'claude' else 'codex/sessions'}"
+        # Sub-agent logs live one level further down in Claude Code's folders.
+        return sorted(os.path.join(d, f) for d, _, fs in os.walk(root) for f in fs if f.endswith(".jsonl") and "subagents" not in d)
+
+
+def digest(path):
+    return hashlib.sha256(open(path, "rb").read()).hexdigest()
+
+
+def once(text, *words):
+    for w in words:
+        n = len(re.findall(rf"(?<!reply to ){w}\b", text))
+        assert n == 1, f"{w} reached the model {n} times"
+
+
+def in_order(text, *words):
+    at = [text.index(w) for w in words]
+    assert at == sorted(at), f"out of order: {words} at {at}"
+
+
+def round_trip(first, second):
+    """first -> second -> first -> second, adding a turn at every stop."""
+    w = World(f"{first} -> {second} -> {first}")
+    talk = {"claude": w.claude, "codex": w.codex}
+    talk[first]("SAY-one USE-TOOL")
+    [original] = w.logs(first)
+    before = digest(original)
+
+    b, said = w.ferry(second, "--no-open")
+    assert "first commit" not in said and "Git: on" in said, said
+    text = talk[second]("SAY-two", b)
+    once(text, "SAY-one", "SAY-two")
+    assert ("tool-says-hi" if first == "claude" else "made_up_tool") in text, "the tool call was lost"
+    assert "[ferry] The turns above" in text, "the note did not reach the model"
+
+    w.git("commit", "-q", "--allow-empty", "-m", "commit made meanwhile")
+    a, said = w.ferry(first, "--no-open")
+    assert "commit made meanwhile" in said, said
+    text = talk[first]("SAY-three", a)
+    once(text, "SAY-one", "SAY-two", "SAY-three")
+    in_order(text, "SAY-one", "SAY-two", "reply to SAY-two", "SAY-three")
+    assert "commit made meanwhile" in text, "the Git note did not reach the model"
+    assert digest(original) == before, "the original session was changed"
+
+    b2, _ = w.ferry(second, "--no-open")
+    assert b2 == b, "the second switch opened another session"
+    text = talk[second]("SAY-four", b2)
+    once(text, "SAY-one", "SAY-two", "SAY-three", "SAY-four")
+    in_order(text, "SAY-two", "SAY-three", "reply to SAY-three", "SAY-four")
+
+    a2, _ = w.ferry(first, "--no-open")
+    assert a2 == a, "the return switch opened another session"
+    text = talk[first]("SAY-five", a2)
+    once(text, "SAY-one", "SAY-two", "SAY-three", "SAY-four", "SAY-five")
+    assert len(w.logs(first)) == 2 and len(w.logs(second)) == 1, "extra sessions were left behind"
+
+    w.ferry(second, "--no-open")
+    for agent in (first, second):
+        # Without --no-open ferry becomes the agent; a version request proves it without a terminal.
+        code, out, err = w.sh(FERRY, agent, "--", "--version")
+        assert code == 0 and re.search(r"\d+\.\d+\.\d+", out.splitlines()[-1]), f"{agent} did not open: {out} {err}"
+    size = [os.path.getsize(p) for p in w.logs(first) + w.logs(second)]
+    b3, said = w.ferry(second, "--no-open")
+    assert b3 == b and "Nothing new" in said, said
+    assert size == [os.path.getsize(p) for p in w.logs(first) + w.logs(second)], "an idle switch wrote something"
+    return w.name
+
+
+def both_moved():
+    """New turns on both sides: nothing is merged and nothing is lost."""
+    w = World("both sides moved")
+    w.claude("SAY-one")
+    b, _ = w.ferry("codex", "--no-open")
+    w.codex("SAY-codex", b)
+    [source] = w.logs("claude")
+    w.claude("SAY-claude", os.path.basename(source)[:-6])
+    left = {p: digest(p) for p in w.logs("codex")}
+    c, said = w.ferry("codex", "--no-open")
+    assert c != b and "Both sides" in said, said
+    assert all(digest(p) == d for p, d in left.items()), "the other branch was changed"
+    text = w.codex("SAY-last", c)
+    once(text, "SAY-one", "SAY-claude", "SAY-last")
+    assert "SAY-codex" not in text, "the branches were mixed"
+    return w.name
+
+
+def compact_codex(w, thread):
+    """Asks Codex to compact a session through its app server, as /compact does."""
+    p = subprocess.Popen(["codex", "app-server"], cwd=w.work, env=w.env, text=True,
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    guard = threading.Timer(30, p.kill)
+    guard.start()
+
+    def send(**message):
+        p.stdin.write(json.dumps(message) + "\n")
+        p.stdin.flush()
+
+    def wait(done):
+        for line in p.stdout:
+            if done(json.loads(line)):
+                return
+        raise AssertionError("codex app-server stopped early")
+
+    send(id=1, method="initialize", params={"clientInfo": {"name": "replay", "version": "0"}})
+    wait(lambda m: m.get("id") == 1)
+    send(method="initialized")
+    send(id=2, method="thread/resume", params={"threadId": thread})
+    wait(lambda m: m.get("id") == 2)
+    send(id=3, method="thread/compact/start", params={"threadId": thread})
+    wait(lambda m: m.get("method") == "turn/completed")
+    p.stdin.close()
+    p.wait(10)
+    guard.cancel()
+
+
+def compacted(first, second):
+    """A session compacted before the first switch, then adopted on the way back."""
+    w = World(f"{first} compacted, then {second} and back")
+    talk = {"claude": w.claude, "codex": w.codex}
+    talk[first]("SAY-one")
+    [original] = w.logs(first)
+    sid = os.path.basename(original)[:-6][-36:]
+    talk[first]("SAY-two", sid)
+    if first == "claude":
+        code, out, err = w.sh("claude", "-p", "--resume", sid, "/compact")
+        assert code == 0, out + err
+    else:
+        compact_codex(w, sid)
+    marker = "compact_boundary" if first == "claude" else '"type":"compacted"'
+    assert marker in open(original).read(), "the session was not compacted"
+    talk[first]("SAY-three", sid)
+    before = digest(original)
+    b, _ = w.ferry(second, "--no-open")
+    text = talk[second]("SAY-four", b)
+    once(text, "SAY-three", "SAY-four")
+    assert "SAY-two" in text, "the compacted part left no trace"
+    a, _ = w.ferry(first, "--no-open")
+    text = talk[first]("SAY-five", a)
+    once(text, "SAY-three", "SAY-four", "SAY-five")
+    in_order(text, "SAY-three", "SAY-four", "reply to SAY-four", "SAY-five")
+    assert digest(original) == before, "the original session was changed"
+    return w.name
+
+
+def still_open():
+    """A session that is open in its agent is left alone."""
+    w = World("target still open")
+    w.claude("SAY-one")
+    b, _ = w.ferry("codex", "--no-open")
+    w.codex("SAY-two", b)
+    a, _ = w.ferry("claude", "--no-open")
+    w.claude("SAY-three", a)
+    os.makedirs(f"{w.dir}/codex/thread-writer-locks", exist_ok=True)
+    with open(f"{w.dir}/codex/thread-writer-locks/{b}.lock", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        _, said = w.ferry("codex", "--no-open", ok=False)
+        assert "close it there first" in said, said
+    b2, _ = w.ferry("codex", "--no-open")
+    assert b2 == b
+    w.codex("SAY-four", b)
+    os.makedirs(f"{w.dir}/claude/sessions", exist_ok=True)
+    with open(f"{w.dir}/claude/sessions/{os.getpid()}.json", "w") as f:
+        json.dump({"pid": os.getpid(), "sessionId": a}, f)
+    _, said = w.ferry("claude", "--no-open", ok=False)
+    assert "close it there first" in said, said
+    return w.name
+
+
+def nothing_there():
+    w = World("empty folder and empty session")
+    _, said = w.ferry("codex", "--no-open", ok=False)
+    assert "no Claude Code session" in said, said
+    w.claude("SAY-one")
+    [real] = w.logs("claude")
+    with open(os.path.join(os.path.dirname(real), "00000000-0000-4000-8000-000000000000.jsonl"), "w") as f:
+        f.write('{"type":"mode","mode":"normal"}\n')
+    b, _ = w.ferry("codex", "--no-open")
+    once(w.codex("SAY-two", b), "SAY-one")
+    _, said = w.ferry("claude", "--no-open", "--session", "nope", ok=False)
+    assert "no Codex session nope" in said, said
+    return w.name
+
+
+def main():
+    cases = [lambda: round_trip("claude", "codex"), lambda: round_trip("codex", "claude"), both_moved,
+             lambda: compacted("claude", "codex"), lambda: compacted("codex", "claude"), still_open, nothing_there]
+    failed = 0
+    with ThreadPoolExecutor(4) as pool:
+        for job in [pool.submit(c) for c in cases]:
+            try:
+                print("ok  ", job.result())
+            except Exception as e:
+                failed += 1
+                print("FAIL", type(e).__name__, str(e)[:1500])
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

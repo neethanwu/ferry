@@ -1,0 +1,373 @@
+/// Claude Code sessions: `~/.claude/projects/<folder>/<id>.jsonl`, one JSON record per line.
+///
+/// Records form a tree through `uuid` and `parentUuid`; the conversation is the path from the
+/// newest leaf to the root. A compaction writes a `compact_boundary` record with no parent, then a
+/// summary, and lists the earlier messages it kept by id.
+namespace ferry.claude
+
+/// The release the written records follow.
+const VERSION: str = "2.1.358"
+const BOUNDARY: str = "\"subtype\":\"compact_boundary\""
+
+/// The project folder name for `cwd`: every UTF-16 unit but ASCII letters and digits becomes `-`.
+pub fn folder_of(cwd: str) -> str {
+    let out: str = ""
+    for i in 0..cwd.len {
+        let b = std.text.byte(cwd, i)
+        if std.text.is_ascii_alnum(b) { out.push_byte(b) }
+        else if b < 0x80 || (b >= 0xc0 && b < 0xf0) { out.push("-") }
+        else if b >= 0xf0 { out.push("--") }
+    }
+    out
+}
+
+pub fn home() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("CLAUDE_CONFIG_DIR") is .Some(d) { return d }
+    "${std.sys.Env.var("HOME") ?? ""}/.claude"
+}
+
+pub fn path_of(cwd: str, id: str) -> str needs { std.sys.Env } {
+    "${home()}/projects/${folder_of(cwd)}/$id.jsonl"
+}
+
+/// Sessions started in `cwd`, newest first.
+pub fn sessions(cwd: str) -> Vec<ferry.Session> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let dir = "${home()}/projects/${folder_of(cwd)}"
+    let out: Vec<ferry.Session> = Vec.new()
+    if !std.sys.Fs.exists(dir)? { return out }
+    for e in std.sys.Fs.list(dir)? {
+        if !(e.kind is .File) || !e.name.ends_with(".jsonl") { continue }
+        let path = "$dir/${e.name}"
+        let st = std.sys.Fs.stat(path)?
+        out.push(ferry.Session { id: e.name[0..e.name.len - 6].clone(), path, modified: st.modified.ns })
+    }
+    out.sort_by { a, b => b.modified.cmp(a.modified) }
+    out
+}
+
+/// One line of the log, reduced to what choosing the live path needs.
+struct Rec {
+    offset: u64
+    from: u64
+    to: u64
+    kind: str
+    uuid: str
+    parent: str
+    message: str
+    boundary: bool
+    /// Conversation the user would recognise: not a sidechain, injected context or an error notice.
+    talk: bool
+    summary: bool
+    calls: Vec<str>
+    results: Vec<str>
+}
+
+fn scan(data: [u8], base: u64) -> (Vec<Rec>, str, u64) {
+    let out: Vec<Rec> = Vec.new()
+    let leaf: str = ""
+    let at: u64 = 0
+    let end: u64 = 0
+    while at < data.len() {
+        let nl = std.bytes.find_byte(data, at, data.len(), '\n')
+        // An unfinished last line belongs to the next read.
+        if nl >= data.len() { break }
+        if nl > at {
+            // A line that is not a valid record is skipped, as Claude Code itself does.
+            let _ = try {
+                let c = std.json.Cursor.new(data[at..nl])
+                let kind = c.str_or("type", "")?
+                if kind == "last-prompt" {
+                    if c.opt_str("leafUuid")? is .Some(l) { leaf = l }
+                } else if c.opt_str("uuid")? is .Some(u) {
+                    let r = record(c, kind, u)?
+                    r.offset = base + at
+                    r.from = at
+                    r.to = nl
+                    // A message newer than the pointer moves the leaf.
+                    if r.talk || r.boundary { leaf = r.uuid.clone() }
+                    out.push(r)
+                }
+            } catch { std.json.Bad => {} }
+        }
+        at = nl + 1
+        end = at
+    }
+    (move out, move leaf, base + end)
+}
+
+fn record(c: std.json.Cursor, kind: str, uuid: str) -> Rec fails { std.json.Bad } {
+    let boundary = kind == "system" && c.str_or("subtype", "")? == "compact_boundary"
+    let r = Rec {
+        offset: 0, from: 0, to: 0,
+        kind: kind.clone(), uuid: uuid.clone(),
+        parent: c.opt_str("parentUuid")? ?? "",
+        message: "", boundary, talk: false,
+        summary: c.bool_or("isCompactSummary", false)?,
+        calls: Vec.new(), results: Vec.new(),
+    }
+    if boundary && r.parent.len == 0 { r.parent = c.opt_str("logicalParentUuid")? ?? "" }
+    if c.bool_or("isSidechain", false)? { return r }
+    if kind == "attachment" {
+        let a = c.field("attachment")?
+        r.talk = a.str_or("type", "")? == "queued_command"
+        return r
+    }
+    if kind != "user" && kind != "assistant" { return r }
+    if c.bool_or("isMeta", false)? || c.bool_or("isApiErrorMessage", false)? { return r }
+    r.talk = true
+    let m = c.field("message")?
+    if kind == "assistant" {
+        r.message = m.str_or("id", "")?
+        // Placeholders Claude Code writes itself, such as "No response requested."
+        if m.str_or("model", "")? == "<synthetic>" { r.talk = false; return r }
+    }
+    let content = m.field("content")?
+    if content.kind()? is .Array {
+        let it = content
+        while it.next_elem()? is .Some(b) {
+            let t = b.str_or("type", "")?
+            if t == "tool_use" { r.calls.push(b.str_or("id", "")?) }
+            if t == "tool_result" { r.results.push(b.str_or("tool_use_id", "")?) }
+        }
+    }
+    r
+}
+
+/// Marks the records on the path from `leaf` up. Parallel tool calls branch off that path, so calls
+/// from the same message and the results of any marked call are marked too. A boundary whose earlier
+/// parent is unknown continues with the record written just before it.
+fn live(recs: Vec<Rec>, leaf: str, cross: bool) -> Vec<bool> {
+    let index: std.Map<str, u64> = std.Map.new()
+    for i in 0..recs.len() { index.insert(recs[i].uuid.clone(), i) }
+    let on: Vec<bool> = Vec.filled(recs.len(), false)
+    let messages: std.Map<str, bool> = std.Map.new()
+    let calls: std.Map<str, bool> = std.Map.new()
+    let next: Option<u64> = match index.get_view_str(leaf) { .Some(v) => .Some(v.to_owned()), .None => .None }
+    while next is .Some(i) {
+        if on[i] { break }
+        on[i] = true
+        if recs[i].message.len > 0 { messages.insert(recs[i].message.clone(), true) }
+        if recs[i].boundary && !cross { break }
+        next = match index.get_view_str(recs[i].parent) {
+            .Some(p) => .Some(p.to_owned()),
+            .None => if recs[i].boundary && i > 0 { .Some(i - 1) } else { .None },
+        }
+    }
+    for i in 0..recs.len() {
+        if recs[i].message.len > 0 && messages.contains_str(recs[i].message) { on[i] = true }
+        if on[i] { for c in recs[i].calls { calls.insert(c.clone(), true) } }
+        for r in recs[i].results { if calls.contains_str(r) { on[i] = true } }
+    }
+    on
+}
+
+/// Where the live conversation starts in the file, and the ids of older messages a compaction kept.
+fn window(fd: std.os.Fd, size: u64) -> (u64, u64, Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let kept: Vec<str> = Vec.new()
+    let cut = match ferry.tail.last_line_with(fd, size, BOUNDARY)? {
+        .None => return (0, 0, move kept),
+        .Some(at) => at,
+    }
+    let start = cut
+    let raw = ferry.tail.slice(fd, cut, std.num.min(size - cut, 1_048_576))?
+    let v = raw.view_of()
+    let line = v[0..std.num.min(std.bytes.find_byte(v, 0, v.len(), '\n'), v.len())]
+    let head: str = try {
+        let meta = std.json.Cursor.new(line).field("compactMetadata")?
+        if meta.opt_field("preservedMessages")? is .Some(p) {
+            let ids = p.field("uuids")?
+            while ids.next_elem()? is .Some(u) { kept.push(u.as_str()?) }
+        }
+        if kept.len() > 0 { kept[0].clone() } else { "" }
+    } catch { std.json.Bad => "" }
+    if head.len > 0 {
+        if ferry.tail.last_line_with(fd, cut, "\"uuid\":\"$head\"")? is .Some(at) { start = at }
+    }
+    (start, cut, move kept)
+}
+
+/// Reads the conversation. With `from` 0 that is the live part: the last compaction's summary, the
+/// messages it kept, and everything after. Otherwise it is what was said since offset `from`, where
+/// `tip` names the last record already carried.
+pub fn read(path: str, from: u64, tip: str) -> ferry.turn.Read needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    let (start, cut, kept) = window(fd, size)?
+    let base = if from == 0 { start } else { std.num.min(start, from) }
+    let buf = ferry.tail.slice(fd, base, size - base)?
+    let data = buf.view_of()
+    let (recs, leaf, end) = scan(data, base)
+    let fresh = from == 0
+    let on = live(recs, leaf, !fresh)
+    let keep: std.Map<str, bool> = std.Map.new()
+    for k in kept { keep.insert(k.clone(), true) }
+
+    let items: Vec<ferry.turn.Item> = Vec.new()
+    if fresh {
+        for i in 0..recs.len() { if recs[i].summary && recs[i].offset >= cut { take(recs[i], data, mut items) } }
+        for i in 0..recs.len() { if recs[i].offset < cut && keep.contains_str(recs[i].uuid) { take(recs[i], data, mut items) } }
+    }
+    // A tip outside the window was compacted away, which is not a rewind.
+    let rewound = false
+    for i in 0..recs.len() {
+        if !fresh && !on[i] && recs[i].uuid == tip { rewound = true }
+        if !on[i] || recs[i].summary { continue }
+        if recs[i].offset >= (if fresh { cut } else { from }) { take(recs[i], data, mut items) }
+    }
+    let (done, upto) = ferry.turn.settle(items, end)
+    let last = if done.len() > 0 { done[done.len() - 1].id.clone() } else { tip.clone() }
+    ferry.turn.Read { items: move done, end: upto, tip: last, rewound }
+}
+
+fn take(r: Rec, data: [u8], mut out: Vec<ferry.turn.Item>) {
+    if !r.talk { return }
+    try { parts(r, std.json.Cursor.new(data[r.from..r.to]), mut out)? } catch { std.json.Bad => {} }
+}
+
+fn parts(r: Rec, c: std.json.Cursor, mut out: Vec<ferry.turn.Item>) fails { std.json.Bad } {
+    let at = c.str_or("timestamp", "")?
+    if r.kind == "attachment" {
+        let text = ferry.turn.text_of(c.field("attachment")?.field("prompt")?)?
+        add(mut out, at, r, .User { text })
+        return
+    }
+    let mine = r.kind == "assistant"
+    let content = c.field("message")?.field("content")?
+    if content.kind()? is .Str {
+        let text = content.as_str()?
+        if mine { add(mut out, at, r, .Agent { text }) } else { add(mut out, at, r, .User { text: typed(text) }) }
+        return
+    }
+    let it = content
+    while it.next_elem()? is .Some(b) {
+        let t = b.str_or("type", "")?
+        if t == "text" {
+            let text = b.str_or("text", "")?
+            if mine { add(mut out, at, r, .Agent { text }) } else { add(mut out, at, r, .User { text: typed(text) }) }
+        } else if t == "tool_use" {
+            let raw = b.field("input")?.raw()?
+            let args = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => "{}" }
+            add(mut out, at, r, .Call { id: b.str_or("id", "")?, name: b.str_or("name", "tool")?, args })
+        } else if t == "tool_result" {
+            let text = match b.opt_field("content")? { .Some(x) => ferry.turn.text_of(x)?, .None => "" }
+            add(mut out, at, r, .Result { id: b.str_or("tool_use_id", "")?, text })
+        } else if t == "image" || t == "document" {
+            add(mut out, at, r, .User { text: "[ferry: an image or file was not carried over]" })
+        }
+    }
+}
+
+fn add(mut out: Vec<ferry.turn.Item>, at: str, r: Rec, part: ferry.turn.Part) {
+    let empty = match part { .User { text } => text.len == 0, .Agent { text } => text.len == 0, _ => false }
+    if empty { return }
+    out.push(ferry.turn.Item { at: at.clone(), offset: r.offset, id: r.uuid.clone(), part: part.clone() })
+}
+
+/// What the user typed. A slash command is stored as tags and becomes `/name args`; the output of a
+/// local command never reached the model and becomes nothing.
+fn typed(text: str) -> str {
+    if text.starts_with("<local-command-") { return "" }
+    if !text.starts_with("<command-") { return text.clone() }
+    let name = between(text, "<command-name>", "</command-name>")
+    let args = between(text, "<command-args>", "</command-args>")
+    if name.len == 0 { return text.clone() }
+    if args.len == 0 { name } else { "$name $args" }
+}
+
+fn between(s: str, open: str, close: str) -> str {
+    let a = (std.text.find(s, open) catch { NotFound => return "" }) + open.len
+    let b = std.text.find_from(s, close, a) catch { NotFound => return "" }
+    s[a..b].clone()
+}
+
+/// True while a running Claude Code process has the session open.
+pub fn is_open(id: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let dir = "${home()}/sessions"
+    if !std.sys.Fs.exists(dir)? { return false }
+    for e in std.sys.Fs.list(dir)? {
+        if !e.name.ends_with(".json") { continue }
+        // The file can vanish between the listing and the read: that process has ended.
+        let text = std.sys.Fs.read_text("$dir/${e.name}") catch { _ => continue }
+        let pid: u64 = try {
+            let c = std.json.Cursor.new(std.bytes.of_str(text))
+            if c.str_or("sessionId", "")? == id { c.u64_or("pid", 0)? } else { 0 }
+        } catch { std.json.Bad => 0 }
+        if pid > 0 && ferry.alive(pid) { return true }
+    }
+    false
+}
+
+/// The live part of the session at `path`, byte for byte, as a new session `id`.
+pub fn copy(path: str, old: str, id: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    let (start, _, _) = window(fd, size)?
+    ferry.rename(ferry.tail.slice(fd, start, size - start)?, old, id)
+}
+
+/// Records for `items`, chained after `leaf`, then the pointer that makes Claude Code resume from
+/// them. `note` goes last as context the model sees and the transcript view hides.
+pub fn write(cwd: str, id: str, leaf: str, items: Vec<ferry.turn.Item>, note: str, now: str, mut out: std.bytes.Bytes) -> str
+    needs { std.sys.Random } fails { std.os.Errno } {
+    let parent = leaf.clone()
+    let prompt: str = ""
+    let head = "\"isSidechain\":false,\"userType\":\"external\",\"cwd\":${ferry.turn.quoted(cwd)},\"sessionId\":\"$id\",\"version\":\"$VERSION\",\"gitBranch\":\"\""
+    let tip: str = ""
+    for it in items {
+        let at = if it.at.len > 0 { it.at.clone() } else { now.clone() }
+        let uuid = std.Uuid.v4()?.text()
+        let up = if parent.len == 0 { "null" } else { "\"$parent\"" }
+        let lead = "{\"parentUuid\":$up,$head,\"uuid\":\"$uuid\",\"timestamp\":${ferry.turn.quoted(at)}"
+        out.push_str(match it.part {
+            .User { text } => {
+                prompt = text.clone()
+                "$lead,\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":${ferry.turn.quoted(text)}}}\n"
+            }
+            .Agent { text } => "$lead,${agent(uuid, "{\"type\":\"text\",\"text\":${ferry.turn.quoted(text)}}", "end_turn")}}\n",
+            .Call { id: call, name, args } => {
+                let input = if is_object(args) { args.clone() } else { "{\"input\":${ferry.turn.quoted(args)}}" }
+                "$lead,${agent(uuid, "{\"type\":\"tool_use\",\"id\":\"${ferry.turn.token(call, 64)}\",\"name\":\"${ferry.turn.token(name, 64)}\",\"input\":$input}", "tool_use")}}\n"
+            }
+            .Result { id: call, text } => "$lead,\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"${ferry.turn.token(call, 64)}\",\"content\":${ferry.turn.quoted(text)}}]}}\n",
+        })
+        parent = uuid.clone()
+        tip = uuid
+    }
+    if note.len > 0 {
+        let uuid = std.Uuid.v4()?.text()
+        let up = if parent.len == 0 { "null" } else { "\"$parent\"" }
+        out.push_str("{\"parentUuid\":$up,$head,\"uuid\":\"$uuid\",\"timestamp\":\"$now\",\"type\":\"user\",\"isMeta\":true,\"message\":{\"role\":\"user\",\"content\":${ferry.turn.quoted(note)}}}\n")
+        parent = uuid
+    }
+    out.push_str("{\"type\":\"last-prompt\",\"lastPrompt\":${ferry.turn.quoted(ferry.turn.shorten(prompt, 200))},\"leafUuid\":\"$parent\",\"sessionId\":\"$id\"}\n")
+    tip
+}
+
+fn agent(uuid: str, block: str, stop: str) -> str {
+    "\"type\":\"assistant\",\"message\":{\"id\":\"msg_ferry_${std.text.replace(uuid, "-", "")}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"$MODEL\",\"content\":[$block],\"stop_reason\":\"$stop\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}"
+}
+
+/// The model name written on carried messages.
+const MODEL: str = "ferry"
+
+fn is_object(args: str) -> bool {
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(args))
+        let ok = c.kind()? is .Object
+        c.skip_value()?
+        ok && c.at_end()
+    } catch { std.json.Bad => false }
+}
+
+/// The record new messages attach to in the session at `path`.
+pub fn leaf_in(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    let (start, _, _) = window(fd, size)?
+    let buf = ferry.tail.slice(fd, start, size - start)?
+    let (_, leaf, _) = scan(buf.view_of(), start)
+    leaf
+}

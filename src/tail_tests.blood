@@ -1,0 +1,36 @@
+namespace ferry.tail
+
+test "the last line with a needle is found across chunk seams" {
+    provide { std.sys.MemFs } {
+        // The needle straddles the seam one chunk before the end.
+        let head: str = "first\n"
+        let line: str = "xx-needle-xx\n"
+        let fill = std.bytes.Bytes.new()
+        fill.push_str(head)
+        fill.push_str(line)
+        while fill.len() < CHUNK + head.len + 6 { fill.push_str("y") }
+        std.sys.Fs.write("/s", fill.view_of().to_vec())?
+        let fd = std.sys.Fs.open("/s", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let size = std.sys.Fs.size(fd)?
+        assert last_line_with(fd, size, "-needle-")? is .Some(6)
+        assert last_line_with(fd, size, "absent")? is .None
+        assert last_line_with(fd, 6, "-needle-")? is .None
+    }
+}
+
+test "appending closes a line a crash left open" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/s", std.bytes.of_str("a\n{half"))?
+        append("/s", std.bytes.of_str("b\n"))?
+        append("/s", std.bytes.of_str("c\n"))?
+        assert std.sys.Fs.read_text("/s")? == "a\n{half\nb\nc\n"
+        assert first_line("/s")?.to_str()? == "a"
+    }
+}
+
+test "a session id is replaced everywhere" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("old,old:oldx")
+    assert ferry.rename(b, "old", "new").to_str()? == "new,new:newx"
+}
