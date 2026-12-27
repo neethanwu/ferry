@@ -76,11 +76,12 @@ pub fn titles() -> std.Map<str, str> needs { std.sys.Fs, std.sys.Env } {
 }
 
 /// Reads the conversation. With `from` 0 that is the live part: what the last compaction retained
-/// and everything after. Otherwise it is what was said since offset `from`.
-pub fn read(path: str, from: u64, tip: str) -> ferry.turn.Read needs { std.sys.Fs } fails { std.sys.IoError } {
+/// and everything after. Otherwise it is what was said since offset `from`. What is in the file from
+/// offset `to` on does not count.
+pub fn read(path: str, from: u64, tip: str, to: u64 = ferry.turn.END) -> ferry.turn.Read needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
-    let size = std.sys.Fs.size(fd)?
+    let size = std.num.min(std.sys.Fs.size(fd)?, to)
     let base = if from > 0 { from } else { ferry.tail.last_line_with(fd, size, COMPACTED)? ?? 0 }
     let buf = ferry.tail.slice(fd, base, size - base)?
     let data = buf.view_of()
@@ -139,6 +140,11 @@ fn item(p: std.json.Cursor, at: str, offset: u64, mut out: Vec<ferry.turn.Item>)
     let call = p.opt_str("call_id")? ?? id.clone()
     let part: ferry.turn.Part = if t == "message" {
         let role = p.str_or("role", "")?
+        if role == "developer" {
+            let given = ferry.turn.text_of(p.field("content")?)?
+            if ferry.given.is(given) { out.push(ferry.turn.Item { at: at.clone(), offset, id, part: .Given { text: given } }) }
+            return
+        }
         let text = if role == "assistant" { ferry.turn.text_of(p.field("content")?)? } else if role == "user" { typed(p)? } else { "" }
         if text.len == 0 { return }
         if role == "assistant" { ferry.turn.Part.Agent { text } } else { ferry.turn.Part.User { text } }
@@ -341,6 +347,7 @@ pub fn write(id: str, ordinal: Option<u64>, items: Vec<ferry.turn.Item>, note: s
                 said = text.clone()
             }
             .Call { id: call, name, args } => emit(mut o, at, "response_item", "{\"type\":\"function_call\",\"name\":\"${ferry.turn.token(name, 64)}\",\"arguments\":${ferry.turn.quoted(args)},\"call_id\":\"${ferry.turn.token(call, 64)}\"}"),
+            .Given { .. } => {}
             .Result { id: call, text } => emit(mut o, at, "response_item", "{\"type\":\"function_call_output\",\"call_id\":\"${ferry.turn.token(call, 64)}\",\"output\":${ferry.turn.quoted(text)}}"),
         }
     }

@@ -48,7 +48,7 @@ HOME=$(mktemp -d) build/ferry status
 Do not try `ferry on` that way: macOS has one login item called ferry, whatever the home, and it would
 get in the way of yours.
 
-If you change when ferry adds, copies or starts over (`src/carry.blood`), check the model in `spec/` too.
+If you change when ferry adds, copies or starts over (`src/carry.blood`), or what the hook passes on (`src/given.blood`), check the model in `spec/` too.
 The [README](README.md#test) has the commands.
 
 ### The Blood version
@@ -64,7 +64,9 @@ Changes need to keep these true:
 - ferry adds only to sessions it created, only at the end, and never to one that is open.
 - If both sides moved on, nothing is merged and nothing is lost.
 - It can be killed at any moment, and the next run finishes the job.
-- An agent's own index or settings are never written.
+- An agent's own index is never written. Its settings are only while the user has open conversations turned on:
+  one hook, put in and taken out by `src/hooks.blood`, with every other byte of the file left as it was.
+- The hook only reads, never fails and never prints an error: it runs in front of the user's message.
 - ferry keeps no conversation text of its own and sends nothing about the user anywhere. Its only request asks
   GitHub for the latest version, and the user can turn that off.
 - `ferry uninstall` leaves nothing behind but conversations. Whatever writes outside `~/.ferry` is undone in

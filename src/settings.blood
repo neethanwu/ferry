@@ -28,6 +28,9 @@ pub struct Settings {
     /// Also sessions started by `claude -p` and the like.
     scripts: bool
     updates: Updates
+    /// Conversations that are open take in what was said in another agent, through a hook.
+    @std.Json(default: true)
+    open: bool
 }
 
 pub const DAY_NS: i64 = 86_400_000_000_000
@@ -54,7 +57,7 @@ pub fn save(s: Settings) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoErr
 pub fn plain(agents: Vec<ferry.Agent>, now: i64) -> Settings {
     let list: Vec<Kept> = Vec.new()
     for a in agents { list.push(Kept { agent: a, since: now - DAY_NS }) }
-    Settings { agents: move list, folders: Vec.new(), scripts: false, updates: .Tell }
+    Settings { agents: move list, folders: Vec.new(), scripts: false, updates: .Tell, open: false }
 }
 
 pub fn since(s: Settings, a: ferry.Agent) -> Option<i64> {
@@ -108,7 +111,7 @@ pub fn talks(agents: Vec<ferry.Agent>) -> Vec<Talk>
     let out: Vec<Talk> = Vec.new()
     for a in agents {
         for s in ferry.serve.all(a)? {
-            if ferry.carry.mirror(ledger, a, s) catch { std.sys.IoError { .. } => true } { continue }
+            if ferry.carry.mirror(ledger, s) catch { std.sys.IoError { .. } => true } { continue }
             let about = ferry.serve.about(a, s.path) catch { std.sys.IoError { .. } => continue }
             let f = about ?? continue
             let held: Vec<ferry.Agent> = [a]
@@ -137,5 +140,5 @@ pub fn say(s: Settings) -> str needs { std.sys.Env } {
     if names.len() < 2 { return "only conversations you carry yourself" }
     let where: Vec<str> = Vec.new()
     for f in s.folders { where.push(ferry.short(f)) }
-    "${ferry.joined(names, "and")}, ${if where.len() == 0 { "in every folder" } else { "in ${std.text.join(where, ", ")}" }}"
+    "${ferry.joined(names, "and")}, ${if where.len() == 0 { "in every folder" } else { "in ${std.text.join(where, ", ")}" }}${if s.open { ", open conversations included" } else { "" }}"
 }

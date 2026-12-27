@@ -1,0 +1,182 @@
+/// Turns that were given to an open session: what ferry's hook tells the model when the user sends a
+/// message, and how that is read back.
+///
+/// The hook only reads. The agent writes what it was told into its own log, next to the user's message,
+/// and the first line says which stretch of which session that was. Whoever reads the log later puts
+/// those turns in the place of the text, so nothing else has to be kept, and nothing can get out of step
+/// when the hook or the agent is stopped halfway.
+namespace ferry.given
+
+const MARK: str = "[ferry] turns "
+
+/// Agents cut off what a hook says beyond this: Claude Code at 10,000 characters, Codex at about 2,500 tokens.
+const ROOM: u64 = 9_000
+/// Most of it that one message takes.
+const ONE: u64 = 4_000
+
+/// The turns meant: the last `last` items of the session at `path` between two offsets.
+@derive(std.Json)
+struct Span {
+    agent: ferry.Agent
+    path: str
+    from: u64
+    to: u64
+    last: u64
+    /// The id of the last one.
+    tip: str
+    /// The record of the open session that they follow on.
+    after: str
+}
+
+pub fn is(text: str) -> bool { text.starts_with(MARK) }
+
+fn first(text: str) -> u64 { std.text.find(text, "\n") ?? text.len }
+
+fn span(text: str) -> Option<Span> {
+    if !is(text) { return .None }
+    try { .Some(std.json.decode<Span>(text[MARK.len..first(text)])?) } catch { _ => .None }
+}
+
+pub fn after(text: str) -> str { match span(text) { .Some(s) => s.after.clone(), .None => "" } }
+
+/// The text as the model understood it, without the line for ferry.
+pub fn plain(text: str) -> str { std.text.trim(text[first(text)..text.len]).clone() }
+
+/// `items` with the turns in place of the texts about them, before the message they came with. Of the
+/// result only the last `need` are made: a session can hold turns of another that hold turns of the first.
+/// `tip` is the id of what comes before `items`.
+pub fn open(items: Vec<ferry.turn.Item>, tip: str, need: u64) -> Vec<ferry.turn.Item> needs { std.sys.Fs } {
+    let out: Vec<ferry.turn.Item> = Vec.new()
+    let i = items.len()
+    while i > 0 && out.len() < need {
+        i -= 1
+        let text: str = match items[i].part { .Given { text } => text.clone(), _ => { out.push(items[i].clone()); continue } }
+        if i > 0 && items[i - 1].part is .User { .. } { i -= 1; out.push(items[i].clone()) }
+        if out.len() >= need { break }
+        // They belong to that message: a cut between the two is told by a count, and what went before
+        // it is what is still there when the user takes the message back.
+        let before: str = if i > 0 { items[i - 1].id.clone() } else { tip.clone() }
+        let got = turns(text, need - out.len())
+        let k = got.len()
+        while k > 0 {
+            k -= 1
+            out.push(ferry.turn.Item { at: got[k].at.clone(), offset: items[i].offset, id: before.clone(), part: got[k].part.clone() })
+        }
+    }
+    out.reverse()
+    out
+}
+
+/// The last `need` of the turns that `text` is about. When their session is gone or has changed, the
+/// text itself has to do.
+fn turns(text: str, need: u64) -> Vec<ferry.turn.Item> needs { std.sys.Fs } {
+    if span(text) is .Some(s) {
+        let n = std.num.min(s.last, need)
+        let got: Vec<ferry.turn.Item> = try {
+            let r = ferry.carry.raw(s.agent, s.path, s.from, "", s.to)?
+            if r.rewound { Vec.new() } else { open(r.items, "", n) }
+        } catch { std.sys.IoError { .. } => Vec.new() }
+        // Making one turn too many is harmless: only the end counts.
+        if n > 0 && got.len() >= n && got[got.len() - 1].id == s.tip {
+            let out: Vec<ferry.turn.Item> = Vec.new()
+            for i in got.len() - n..got.len() { out.push(got[i].clone()) }
+            return out
+        }
+    }
+    [ferry.turn.Item { at: "", offset: 0, id: "", part: .User { text: plain(text) } }]
+}
+
+/// What the model of an open session is told. The newest turns matter most, so the oldest give way.
+fn tell(from: ferry.Agent, items: Vec<ferry.turn.Item>, s: Span) -> str {
+    let head = "$MARK${std.json.encode(s)}\nThe user went on with this conversation in ${ferry.title(from)}. The turns below were said there after your last one here and before the message you are answering now. Take them as part of this conversation. The tools used there were that agent's own, and files may have changed since, so check before relying on earlier output."
+    let lines: Vec<str> = Vec.new()
+    let size = head.len + s.path.len + 100
+    let left: u64 = 0
+    let i = items.len()
+    while i > 0 {
+        i -= 1
+        let line: str = match items[i].part {
+            .User { text } => "User: ${ferry.turn.shorten(text, ONE)}",
+            .Agent { text } => "${ferry.title(from)}: ${ferry.turn.shorten(text, ONE)}",
+            .Call { name, args, .. } => "(${ferry.title(from)} used $name: ${ferry.turn.shorten_line(ferry.list.line(args), 200)})",
+            .Result { .. } | .Given { .. } => continue,
+        }
+        if left > 0 || size + line.len + 2 > ROOM { left += 1; continue }
+        size += line.len + 2
+        lines.push(line)
+    }
+    lines.reverse()
+    let note = if left > 0 { "\n\n($left earlier messages and tool calls were left out here.)" } else { "" }
+    "$head\nFull log: ${s.path}$note\n\n${std.text.join(lines, "\n\n")}"
+}
+
+struct Offer { from: ferry.Agent, items: Vec<ferry.turn.Item>, span: Span }
+
+/// What to tell the model of session `id`, open in agent `a`, about the conversation it is part of;
+/// `prompt` is what the user just sent. `.None` when there is nothing new, or when both sides moved on:
+/// then the turns do not follow on what the session holds.
+fn offer(set: ferry.settings.Settings, a: ferry.Agent, id: str, prompt: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let ledger = ferry.link.load()?
+    let best: Option<Offer> = .None
+    for b in ferry.others(a) {
+        let k = ferry.carry.known(ledger, id, b) ?? continue
+        let l = ledger.links[k]
+        let mine = ferry.carry.side(l, id)
+        let theirs = ferry.carry.peer(l, id)
+        if mine.agent != a || !std.sys.Fs.exists(theirs.path)? || !std.sys.Fs.exists(mine.path)? { continue }
+        if !ferry.serve.wanted(ledger, set, a, id, l.cwd) || !ferry.serve.wanted(ledger, set, b, id, l.cwd) { continue }
+        let new = ferry.carry.news(theirs)?
+        if new.rewound || new.items.len() == 0 { continue }
+        let own = ferry.carry.news(mine)?
+        if own.rewound { continue }
+        let after = own.tip.clone()
+        // Some agents have written the message down already.
+        if own.items.len() > 0 {
+            if own.items[own.items.len() - 1].part is .User { text } {
+                if a is .Antigravity || text == prompt { own.items.truncate(own.items.len() - 1); after = "" }
+            }
+        }
+        let n = ferry.turn.common(new.items, own.items)
+        if n < own.items.len() || n == new.items.len() || ferry.carry.is_busy(b, theirs.id, theirs.path)? { continue }
+        let fresh = ferry.carry.rest(new.items, n)
+        // The others are behind: ferry has yet to bring them what this one has.
+        if best is .Some(o) { if o.items.len() >= fresh.len() { continue } }
+        let s = Span { agent: b, path: theirs.path.clone(), from: theirs.offset, to: new.end, last: fresh.len(), tip: fresh[fresh.len() - 1].id.clone(), after }
+        best = .Some(Offer { from: b, items: fresh, span: s })
+    }
+    match best { .Some(o) => .Some(tell(o.from, o.items, o.span)), .None => .None }
+}
+
+/// How long the user's message may wait for a carry to end, in steps of 50 ms.
+const PATIENCE: u64 = 40
+
+/// `offer`, while nothing is being carried: between a carry and the note of it in the ledger, turns from
+/// here would look new there. `spec/Sync.tla` has the case.
+fn settled(a: ferry.Agent, id: str, prompt: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, ferry.Stop } {
+    let set = ferry.settings.load()? ?? return .None
+    if !set.open || ferry.carry.latest(ferry.link.load()?, id) is .None { return .None }
+    for _ in 0..PATIENCE {
+        try { return std.sys.Fs.with_lock("${ferry.link.dir()}/lock", .ExclusiveNonBlocking, || offer(set, a, id, prompt)?)? } catch {
+            std.sys.IoError { path, kind } => if !(kind is .WouldBlock) { fail std.sys.IoError { path, kind } },
+            _ => ?,
+        }
+        std.time.sleep(std.time.millis(50))
+    }
+    .None
+}
+
+/// `ferry hook`: reads what agent `a` says about the message (`input`) and answers in its terms.
+pub fn answer(a: ferry.Agent, input: [u8]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let text: Option<str> = try {
+        let c = std.json.Cursor.new(input)
+        // Antigravity runs the hook before every request to the model, also those between tool calls.
+        if a is .Antigravity && c.u64_or("invocationNum", 0)? != 0 { .None }
+        else { settled(a, c.str_or(if a is .Antigravity { "conversationId" } else { "session_id" }, "")?, c.str_or("prompt", "")?)? }
+    } catch { _ => .None }
+    let t = text ?? return "{}"
+    let q = ferry.turn.quoted(t)
+    if a is .Antigravity { "{\"injectSteps\":[{\"systemMessage\":{\"systemMessage\":$q}}]}" }
+    else { "{\"hookSpecificOutput\":{\"hookEventName\":\"UserPromptSubmit\",\"additionalContext\":$q}}" }
+}

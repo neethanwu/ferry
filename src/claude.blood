@@ -169,7 +169,8 @@ fn record(c: std.json.Cursor, kind: str, uuid: str) -> Rec fails { std.json.Bad 
     if c.bool_or("isSidechain", false)? { return r }
     if kind == "attachment" {
         let a = c.field("attachment")?
-        r.talk = a.str_or("type", "")? == "queued_command"
+        let t = a.str_or("type", "")?
+        r.talk = t == "queued_command" || (t == "hook_additional_context" && ferry.given.is(hooked(a)))
         return r
     }
     if kind != "user" && kind != "assistant" { return r }
@@ -248,13 +249,14 @@ fn window(fd: std.os.Fd, size: u64) -> (u64, u64, Vec<str>) needs { std.sys.Fs }
 
 /// Reads the conversation. With `from` 0 that is the live part: the last compaction's summary, the
 /// messages it kept, and everything after. Otherwise it is what was said since offset `from`, where
-/// `tip` names the last record already carried.
-pub fn read(path: str, from: u64, tip: str) -> ferry.turn.Read needs { std.sys.Fs } fails { std.sys.IoError } {
+/// `tip` names the last record already carried. What is in the file from offset `to` on does not count.
+pub fn read(path: str, from: u64, tip: str, to: u64 = ferry.turn.END) -> ferry.turn.Read needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
-    let size = std.sys.Fs.size(fd)?
+    let size = std.num.min(std.sys.Fs.size(fd)?, to)
     let (start, cut, kept) = window(fd, size)?
-    let base = if from == 0 { start } else { std.num.min(start, from) }
+    // Without a tip there is nothing to look for in what came before.
+    let base = if from == 0 { start } else if tip.len == 0 { from } else { std.num.min(start, from) }
     let buf = ferry.tail.slice(fd, base, size - base)?
     let data = buf.view_of()
     let (recs, leaf, end) = scan(data, base)
@@ -275,12 +277,24 @@ pub fn read(path: str, from: u64, tip: str) -> ferry.turn.Read needs { std.sys.F
     for i in 0..recs.len() {
         if !fresh && !on[i] && recs[i].uuid == tip { rewound = true }
         if !on[i] || recs[i].summary { continue }
-        if recs[i].offset >= (if fresh { cut } else { from }) { take(recs[i], data, mut items) }
+        if recs[i].offset < (if fresh { cut } else { from }) { continue }
+        let n = items.len()
+        take(recs[i], data, mut items)
+        if items.len() == n { continue }
+        // The user went back to an earlier message just before this one, so the turns do not follow on
+        // what is above them. They stay what they were for the model: a text about them.
+        if items[n].part is .Given { text } {
+            let after = ferry.given.after(text)
+            for k in 0..recs.len() { if recs[k].uuid == after && !on[k] { items[n].part = .User { text: ferry.given.plain(text) }; break } }
+        }
     }
     let (done, upto) = ferry.turn.settle(items, end)
     let last = if done.len() > 0 { done[done.len() - 1].id.clone() } else { tip.clone() }
     ferry.turn.Read { items: move done, end: upto, tip: last, rewound, compacted: fresh && cut > 0, summaries }
 }
+
+/// What a hook added. A record read wrongly here would break the path through it, so trouble is no text.
+fn hooked(a: std.json.Cursor) -> str { try { ferry.turn.text_of(a.field("content")?)? } catch { std.json.Bad => "" } }
 
 fn take(r: Rec, data: [u8], mut out: Vec<ferry.turn.Item>) {
     if !r.talk { return }
@@ -290,7 +304,12 @@ fn take(r: Rec, data: [u8], mut out: Vec<ferry.turn.Item>) {
 fn parts(r: Rec, c: std.json.Cursor, mut out: Vec<ferry.turn.Item>) fails { std.json.Bad } {
     let at = c.str_or("timestamp", "")?
     if r.kind == "attachment" {
-        let text = ferry.turn.text_of(c.field("attachment")?.field("prompt")?)?
+        let a = c.field("attachment")?
+        if a.str_or("type", "")? == "hook_additional_context" {
+            add(mut out, at, r, .Given { text: hooked(a) })
+            return
+        }
+        let text = ferry.turn.text_of(a.field("prompt")?)?
         add(mut out, at, r, .User { text })
         return
     }
@@ -399,6 +418,7 @@ pub fn write(cwd: str, id: str, leaf: str, items: Vec<ferry.turn.Item>, note: st
                 let input = if is_object(args) { args.clone() } else { "{\"input\":${ferry.turn.quoted(args)}}" }
                 "$lead,${agent(uuid, "{\"type\":\"tool_use\",\"id\":\"${ferry.turn.token(call, 64)}\",\"name\":\"${ferry.turn.token(name, 64)}\",\"input\":$input}", "tool_use")}}\n"
             }
+            .Given { .. } => continue,
             .Result { id: call, text } => "$lead,\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"${ferry.turn.token(call, 64)}\",\"content\":${ferry.turn.quoted(text)}}]}}\n",
         })
         parent = uuid.clone()

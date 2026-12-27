@@ -1,0 +1,195 @@
+/// The entry ferry puts into an agent's settings when the user wants open conversations to take in what
+/// was said elsewhere. This is all ferry ever writes there, and every way out of it takes it out again.
+namespace ferry.hooks
+
+/// Where an entry was put, noted before it is.
+@derive(std.Json)
+struct Entry {
+    agent: ferry.Agent
+    file: str
+    /// The text put in, to take the same out again while the file is as ferry left it.
+    put: str
+    /// Objects and arrays that were made for it.
+    made: u64
+    /// The file was not there before.
+    fresh: bool
+    /// Neither was its folder.
+    folder: bool
+}
+
+@derive(std.Json)
+struct Book { entries: Vec<Entry> }
+
+/// Agents that pass on what a hook tells them when the user sends a message. Grok Build drops it.
+pub fn able() -> Vec<ferry.Agent> { [.Claude, .Codex, .Antigravity] }
+
+fn path() -> str needs { std.sys.Env } { "${ferry.link.dir()}/hooks.json" }
+
+fn file_of(a: ferry.Agent) -> str needs { std.sys.Env } {
+    match a {
+        .Claude => "${ferry.claude.home()}/settings.json",
+        .Codex => "${ferry.codex.home()}/hooks.json",
+        .Antigravity => "${std.sys.Env.var("HOME") ?? ""}/.gemini/config/hooks.json",
+        .Grok => "",
+    }
+}
+
+fn keys(a: ferry.Agent) -> Vec<str> { if a is .Antigravity { ["ferry", "PreInvocation"] } else { ["hooks", "UserPromptSubmit"] } }
+
+/// The part of the command no other hook has.
+fn mark(a: ferry.Agent) -> str { "ferry' hook ${ferry.verb(a)}" }
+
+/// Without the program the command does nothing and says so the way the agents expect.
+pub fn command(a: ferry.Agent, exe: str, home: str) -> str {
+    let env = if home.len > 0 { "FERRY_HOME=${ferry.quoted(home)} " } else { "" }
+    let p = ferry.quoted(exe)
+    "if [ -x $p ]; then $env$p hook ${ferry.verb(a)}; else echo '{}'; fi"
+}
+
+fn item(a: ferry.Agent, line: str) -> str {
+    let one = "{\"type\": \"command\", \"command\": ${ferry.turn.quoted(line)}, \"timeout\": 10}"
+    if a is .Antigravity { one } else { "{\"hooks\": [$one]}" }
+}
+
+fn book() -> Book needs { std.sys.Fs, std.sys.Env } { try { std.json.decode<Book>(std.sys.Fs.read_text(path())?)? } catch { _ => Book { entries: Vec.new() } } }
+
+fn keep(b: Book) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    if b.entries.len() == 0 { std.sys.Fs.remove_tree(path())?; return }
+    std.sys.Fs.make_dir_all(ferry.link.dir())?
+    std.sys.Fs.write_atomic(path(), std.bytes.of_str(std.json.encode_pretty(b)))?
+}
+
+/// Puts `text` in the place of the file in one step, because an agent can be reading it. A link stays a
+/// link, and the permissions stay what they were.
+fn write(file: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(file)? { std.sys.Fs.write_atomic(file, std.bytes.of_str(text))?; return }
+    let real = std.sys.Fs.resolve(file)?
+    let mode = std.sys.Fs.stat(real)?.mode & 0o777
+    let draft = "$real.ferry"
+    std.sys.Fs.remove_tree(draft)?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(draft), .CreateNew, mode.to_u32())?
+    let done: Result<(), std.sys.IoError> = try { std.sys.Fs.write_all(fd, std.bytes.of_str(text))?; std.sys.Fs.sync(fd, .Stable)? }
+    std.sys.Fs.close_quiet(move fd)
+    if done is .Err(e) { std.sys.Fs.remove_tree(draft)?; fail e }
+    // The umask can have taken something away.
+    if std.sys.Fs.stat(draft)?.mode & 0o777 == mode { std.sys.Fs.rename(draft, real)?; return }
+    std.sys.Fs.remove(draft)?
+    std.sys.Fs.write(real, std.bytes.of_str(text))?
+}
+
+fn text_of(file: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(file) catch { _ => "" } }
+
+pub fn installed(a: ferry.Agent) -> bool needs { std.sys.Fs, std.sys.Env } { std.text.contains(text_of(file_of(a)), mark(a)) }
+
+/// The command for this program.
+fn line(a: ferry.Agent) -> str needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    command(a, std.sys.Process.self_path()?, std.sys.Env.var_non_empty("FERRY_HOME") ?? "")
+}
+
+fn current(a: ferry.Agent) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    std.text.contains(text_of(file_of(a)), ferry.turn.quoted(line(a)?))
+}
+
+/// Whether a session of `to` in folder `cwd` that is open takes in what is said in `from`.
+pub fn takes(s: ferry.settings.Settings, from: ferry.Agent, to: ferry.Agent, cwd: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    s.open && ferry.settings.since(s, from) is .Some(_) && ferry.settings.since(s, to) is .Some(_) && ferry.settings.covers(s, cwd) && installed(to)
+}
+
+/// Whether hooks are to be there: the user wants them, and the background they belong to is on.
+pub fn wanted(s: ferry.settings.Settings) -> bool needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } { s.open && ferry.background.installed()? }
+
+/// What came of bringing the agents' settings in line.
+pub struct Outcome {
+    /// Agents that have the hook now and did not before.
+    added: Vec<ferry.Agent>
+    /// Files that are not the way ferry knows them, so they were left alone.
+    odd: Vec<str>
+}
+
+/// Puts the hook where `s` wants it and takes it out everywhere else.
+pub fn apply(s: ferry.settings.Settings, here: Vec<ferry.Agent>) -> Outcome
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let out = Outcome { added: Vec.new(), odd: Vec.new() }
+    let on = wanted(s)?
+    std.sys.Fs.make_dir_all(ferry.link.dir())?
+    std.sys.Fs.with_lock("${ferry.link.dir()}/hooks.lock", .Exclusive, || {
+        for a in able() {
+            if on && here.contains(a) && ferry.settings.since(s, a) is .Some(_) {
+                if current(a)? { continue }
+                take(a)?
+                if put(a)? { out.added.push(a) } else { out.odd.push(file_of(a)) }
+            } else { take(a)? }
+        }
+    })?
+    out
+}
+
+/// Takes the hook out of every agent.
+pub fn clear() needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, ferry.Stop } {
+    for a in able() { take(a)? }
+    for f in files() { fail ferry.Stop { why: "the hook could not be taken out of ${ferry.short(f)}, because the file is not valid JSON; repair it, then run this again", on: "" } }
+}
+
+/// Files that have the hook in them.
+pub fn files() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = Vec.new()
+    for e in book().entries { if std.text.contains(text_of(e.file), mark(e.agent)) { out.push(e.file.clone()) } }
+    for a in able() { if installed(a) && !ferry.carry.has(out, file_of(a)) { out.push(file_of(a)) } }
+    out
+}
+
+fn put(a: ferry.Agent) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let file = file_of(a)
+    let fresh = !std.sys.Fs.exists(file)?
+    let old: str = if fresh { "{}\n" } else { std.sys.Fs.read_text(file) catch { _ => return false } }
+    let new = ferry.splice.add(old, keys(a), item(a, line(a)?)) ?? return false
+    let b = book()
+    let dir = std.path.parent(file) ?? "."
+    let folder = !std.sys.Fs.exists(dir)?
+    b.entries.push(Entry { agent: a, file: file.clone(), put: new.put.clone(), made: new.made, fresh, folder })
+    keep(b)?
+    if folder { std.sys.Fs.make_dir_all(dir)? }
+    write(file, new.text)?
+    true
+}
+
+/// Takes the hook of agent `a` out of the files it was put into, and out of the one it would be in now.
+fn take(a: ferry.Agent) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let b = book()
+    let left = Book { entries: Vec.new() }
+    for e in b.entries {
+        if e.agent == a { undo(e)? }
+        // What could not be taken out is kept in mind.
+        if e.agent != a || std.text.contains(text_of(e.file), mark(a)) { left.entries.push(e.clone()) }
+    }
+    undo(Entry { agent: a, file: file_of(a), put: "", made: 0, fresh: false, folder: false })?
+    if left.entries.len() < b.entries.len() { keep(left)? }
+}
+
+fn undo(e: Entry) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let text = text_of(e.file)
+    let first = true
+    while std.text.contains(text, mark(e.agent)) {
+        // Taken out by its place, which Codex's own note about it goes by.
+        let c = ferry.splice.remove(text, keys(e.agent), mark(e.agent), e.made) ?? break
+        let same = first && e.put.len > 0 && std.text.split(text, e.put).len() == 2
+        text = if same { std.text.replace(text, e.put, "") } else { c.text }
+        first = false
+        if e.fresh && std.text.trim(text) == "{}" {
+            std.sys.Fs.remove(e.file)?
+            let dir = std.path.parent(e.file) ?? "."
+            if e.folder && std.sys.Fs.list(dir)?.len() == 0 { std.sys.Fs.remove_tree(dir)? }
+        } else { write(e.file, text)? }
+        if e.agent is .Codex { forget(e.file, c.group, c.item)? }
+    }
+}
+
+/// Takes out Codex's note that the user trusts the hook.
+fn forget(file: str, group: u64, item: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let config = "${std.path.parent(file) ?? "."}/config.toml"
+    let text = text_of(config)
+    for f in [file.clone(), std.sys.Fs.resolve(file) catch { _ => file.clone() }] {
+        let new = ferry.splice.untable(text, "[hooks.state.${ferry.turn.quoted("$f:user_prompt_submit:$group:$item")}]", "[hooks.state]")
+        if new != text { write(config, new)?; return }
+    }
+}

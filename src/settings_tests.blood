@@ -13,6 +13,9 @@ test "settings survive the disk, and a damaged file is named" {
         let t = load()?.get()?
         assert t.agents.len() == 2 && since(t, .Grok) == .Some(NOW - DAY_NS) && since(t, .Codex) is .None
         assert covers(t, "/a") && covers(t, "/a/b") && !covers(t, "/ab")
+        // As version 0.1 wrote it.
+        std.sys.Fs.write(path(), std.bytes.of_str("{\"agents\": [], \"folders\": [], \"scripts\": true, \"updates\": \"Never\"}"))?
+        assert load()?.get()?.scripts && !load()?.get()?.open
         std.sys.Fs.write(path(), [123u8])?
         assert try { load()?; false } catch { ferry.Stop { why, .. } => std.text.contains(why, "damaged"), std.sys.IoError { .. } => false }
     }

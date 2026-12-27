@@ -8,14 +8,17 @@ fn plist_path() -> str needs { std.sys.Env } { "${home()}/Library/LaunchAgents/$
 pub fn log_path() -> str needs { std.sys.Env } { "${ferry.link.dir()}/serve.log" }
 pub fn lock_path() -> str needs { std.sys.Env } { "${ferry.link.dir()}/serve.lock" }
 
+/// Whether the user turned the background on.
+pub fn installed() -> bool needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } { std.sys.Fs.exists(plist_path())? }
+
 @derive(Copy, Eq)
 pub enum State { Off, On, Stopped, Terminal }
 
 /// Whether `ferry serve` runs, and who started it.
 pub fn state() -> State needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
-    let installed = std.sys.Fs.exists(plist_path())?
+    let here = installed()?
     let runs = ferry.held(lock_path(), .ExclusiveNonBlocking)?
-    if installed { if runs { .On } else { .Stopped } } else if runs { .Terminal } else { .Off }
+    if here { if runs { .On } else { .Stopped } } else if runs { .Terminal } else { .Off }
 }
 
 pub struct Setting { name: str, value: str }

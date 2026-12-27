@@ -81,8 +81,7 @@ fn step(a: ferry.Agent, to: ferry.Agent, s: ferry.Session, set: ferry.settings.S
         let from = ferry.settings.since(set, to)
         let recent = from is .Some(f) && s.modified >= f && ferry.settings.since(set, a) is .Some(_)
         if !there && !recent { return .Done }
-        let busy = match a { .Claude => ferry.claude.is_busy(s.id)?, .Codex => ferry.codex.is_busy(s.id, s.path)?, .Grok => ferry.grok.is_busy(s.id, s.path)?, .Antigravity => ferry.antigravity.is_busy(s.id, s.path)? }
-        if busy { return .Busy }
+        if ferry.carry.is_busy(a, s.id, s.path)? { return .Busy }
         let known: Option<str> = .None
         for l in ledger.links { if l.a.id == s.id || l.b.id == s.id { known = .Some(l.cwd.clone()) } }
         let cwd: str = match known {
@@ -92,10 +91,10 @@ fn step(a: ferry.Agent, to: ferry.Agent, s: ferry.Session, set: ferry.settings.S
         if !wanted(ledger, set, a, s.id, cwd) || !wanted(ledger, set, to, s.id, cwd) { return .Done }
         // A copy ferry made says nothing about how old the conversation is, so it does not bring it
         // anywhere new. The session it was made from does.
-        if !there && ferry.carry.mirror(ledger, a, s)? { return .Done }
+        if !there && ferry.carry.mirror(ledger, s)? { return .Done }
         // Without its folder a session cannot be opened anywhere.
         if !std.sys.Fs.exists(cwd)? { return .Done }
-        let out = std.sys.Fs.with_lock("${ferry.link.dir()}/lock", .Exclusive, || ferry.carry.carry(a, to, cwd, s, false)?)?
+        let out = std.sys.Fs.with_lock("${ferry.link.dir()}/lock", .Exclusive, || ferry.carry.carry(a, to, cwd, s, false, ferry.hooks.takes(set, a, to, cwd))?)?
         if out.moved { std.sys.Stdio.write_out("${clock()}  $cwd: ${out.said}\n")? }
         return .Done
     } catch {
@@ -111,7 +110,7 @@ fn step(a: ferry.Agent, to: ferry.Agent, s: ferry.Session, set: ferry.settings.S
 
 /// Whether the conversation of session `id` is to be kept in line in agent `a`: the background is on for
 /// that agent and folder, or the user took it there.
-fn wanted(l: ferry.link.Ledger, set: ferry.settings.Settings, a: ferry.Agent, id: str, cwd: str) -> bool {
+pub fn wanted(l: ferry.link.Ledger, set: ferry.settings.Settings, a: ferry.Agent, id: str, cwd: str) -> bool {
     (ferry.settings.since(set, a) is .Some(_) && ferry.settings.covers(set, cwd)) || ferry.carry.asked(l, id, a)
 }
 

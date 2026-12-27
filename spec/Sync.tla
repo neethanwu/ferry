@@ -26,6 +26,8 @@ CONSTANTS
     CountOwn,       \* record where Ferry's own turns end, not the file's size afterwards
     KeepLinks,      \* keep a session's old link when the conversation moves to a new pair
     SearchAll,      \* look for the conversation in sessions linked through a third agent
+    HookLocks,      \* the hook looks only while Ferry is not at work, so the ledger is up to date
+    Hooks,          \* an open session may be given turns along with the user's next message
     Agents          \* the agents in use, out of "claude", "codex" and "grok"
 
 Others(a) == Agents \ {a}
@@ -40,7 +42,8 @@ VARIABLES
     mem,        \* mem[s]: the conversation the running agent has in memory
     said,       \* number of turns said
     home,       \* home[t]: the session turn t was said in
-    ctx,        \* ctx[t]: the conversation the user saw when saying turn t
+    ctx,        \* ctx[t]: the conversation turn t was said in, as the model knew it
+    with,       \* with[t]: turns of another session the hook gave the model along with turn t
     links,      \* the ledger, oldest first
     dirty,      \* <<session, agent>> pairs Ferry has yet to look at: the session changed
     pc, job,    \* Ferry's own progress, lost when it is killed
@@ -48,12 +51,43 @@ VARIABLES
     needless    \* a new session was made although the old one could have been continued
 
 files == <<count, agent, ours, exists, log, live>>
-user  == <<state, mem, said, home, ctx>>
+user  == <<state, mem, said, home, ctx, with>>
 vars  == <<files, user, links, dirty, pc, job, crashes, needless>>
 
 Range(q) == {q[i] : i \in 1..Len(q)}
 IsPrefix(p, q) == Len(p) <= Len(q) /\ SubSeq(q, 1, Len(p)) = p
 NoJob == [kind |-> "none"]
+
+-----------------------------------------------------------------------------
+(* The ledger. A link names a session on each side, how much of each log is *)
+(* already on the other side, and the last turn that is (its tip). Of the  *)
+(* links between a session and an agent, the newest counts.                *)
+
+SideOf(l, s) == IF l.a.id = s THEN l.a ELSE l.b
+PeerOf(l, s) == IF l.a.id = s THEN l.b ELSE l.a
+Naming(s) == {i \in 1..Len(links) : links[i].a.id = s \/ links[i].b.id = s}
+Newest(I) == IF I = {} THEN 0 ELSE CHOOSE i \in I : \A j \in I : j <= i
+Known(s, x) == Newest({i \in Naming(s) : agent[PeerOf(links[i], s).id] = x})
+Side(s, at, tip) == [id |-> s, at |-> at, tip |-> tip]
+Tip(q) == IF q = <<>> THEN 0 ELSE q[Len(q)]
+
+\* What a reader returns for session s from offset `at`.
+News(s, at) == SelectSeq(live[s], LAMBDA t : \E i \in at + 1..Len(log[s]) : log[s][i] = t)
+
+\* Offset just after turn t in session s. A turn the user took back can be there twice, when it was given
+\* again from the other side; the later one is meant.
+UpTo(s, t) == CHOOSE i \in 1..Len(log[s]) : log[s][i] = t /\ \A j \in i + 1..Len(log[s]) : log[s][j] # t
+
+\* The user took back something this side had carried. That turn may be there again since, further on.
+Rewound(s, side) == side.tip # 0 /\ (side.tip \notin Range(live[s]) \/ UpTo(s, side.tip) > side.at)
+
+RECURSIVE Common(_, _)
+Common(p, q) == IF p = <<>> \/ q = <<>> \/ Head(p) # Head(q) THEN 0 ELSE 1 + Common(Tail(p), Tail(q))
+
+\* Sessions tied to s by links, directly or through others.
+RECURSIVE Reach(_)
+Reach(S) == LET T == S \cup UNION {{links[i].a.id, links[i].b.id} : i \in {j \in 1..Len(links) : links[j].a.id \in S \/ links[j].b.id \in S}}
+            IN IF T = S THEN S ELSE Reach(T)
 
 -----------------------------------------------------------------------------
 (* The user and the agents. *)
@@ -70,6 +104,7 @@ Init ==
     /\ said = 0
     /\ home = [t \in 1..MaxTurns |-> 0]
     /\ ctx = [t \in 1..MaxTurns |-> <<>>]
+    /\ with = [t \in 1..MaxTurns |-> <<>>]
     /\ links = <<>>
     /\ dirty = {}
     /\ pc = "idle"
@@ -87,69 +122,64 @@ Load(s) ==
     /\ exists[s] /\ state[s] = "closed" /\ said < MaxTurns /\ ~Locked(s)
     /\ state' = [state EXCEPT ![s] = IF agent[s] = "claude" THEN "loaded" ELSE "open"]
     /\ mem' = [mem EXCEPT ![s] = live[s]]
-    /\ UNCHANGED <<files, said, home, ctx, links, dirty, pc, job, needless>>
+    /\ UNCHANGED <<files, said, home, ctx, with, links, dirty, pc, job, needless>>
 
 Announce(s) ==
     /\ state[s] = "loaded"
     /\ state' = [state EXCEPT ![s] = "open"]
-    /\ UNCHANGED <<files, mem, said, home, ctx, links, dirty, pc, job, needless>>
+    /\ UNCHANGED <<files, mem, said, home, ctx, with, links, dirty, pc, job, needless>>
+
+\* The hook reads both logs and gives what is new on the other side, when nothing is new on this one. It
+\* writes nothing: the turns get into the log with the message. When the user has just gone back in
+\* Claude Code, the turns would not follow on what the model has; readers then take them for a text.
+CanTake(s) == Hooks /\ agent[s] # "grok"
+Offers(s) == {<<>>} \cup
+    {LET l == links[Known(s, x)]
+         theirs == News(PeerOf(l, s).id, PeerOf(l, s).at)
+     IN SubSeq(theirs, Len(News(s, SideOf(l, s).at)) + 1, Len(theirs)) :
+        x \in {y \in Others(agent[s]) :
+            /\ CanTake(s) /\ (HookLocks => pc = "idle") /\ mem[s] = live[s] /\ Known(s, y) # 0
+            /\ LET l == links[Known(s, y)]
+                   p == PeerOf(l, s)
+                   mine == News(s, SideOf(l, s).at)
+               IN /\ exists[p.id] /\ ~Rewound(p.id, p) /\ ~Rewound(s, SideOf(l, s))
+                  /\ Common(News(p.id, p.at), mine) = Len(mine)}}
 
 \* Claude Code's records name their parent, so the live conversation is what the agent had in memory.
 \* Codex and Grok replay their files from the top, so it is whatever the file holds.
-Say(s) ==
+Say(s) == \E g \in Offers(s) :
     LET t == said + 1 IN
     /\ state[s] = "open" /\ said < MaxTurns /\ ~(pc = "write" /\ job.dst = s)
     /\ said' = t
     /\ home' = [home EXCEPT ![t] = s]
-    /\ ctx' = [ctx EXCEPT ![t] = mem[s]]
-    /\ mem' = [mem EXCEPT ![s] = Append(@, t)]
-    /\ log' = [log EXCEPT ![s] = Append(@, t)]
-    /\ live' = [live EXCEPT ![s] = Append(IF agent[s] = "claude" THEN mem[s] ELSE @, t)]
+    /\ ctx' = [ctx EXCEPT ![t] = mem[s] \o g]
+    /\ with' = [with EXCEPT ![t] = g]
+    /\ mem' = [mem EXCEPT ![s] = @ \o Append(g, t)]
+    /\ log' = [log EXCEPT ![s] = @ \o Append(g, t)]
+    /\ live' = [live EXCEPT ![s] = (IF agent[s] = "claude" THEN mem[s] ELSE @) \o Append(g, t)]
     /\ dirty' = dirty \cup Changed(s)
     /\ UNCHANGED <<count, agent, ours, exists, state, links, pc, job, needless>>
+
+\* `q` without its last turn and what the hook gave along with it.
+Back(s, q) == SubSeq(q, 1, Len(q) - 1 - (IF home[q[Len(q)]] = s THEN Len(with[q[Len(q)]]) ELSE 0))
 
 \* Codex and Grok record a rewind at once, Claude Code only with the next message.
 Rewind(s) ==
     /\ state[s] = "open" /\ Len(mem[s]) > 0 /\ said < MaxTurns
-    /\ mem' = [mem EXCEPT ![s] = SubSeq(@, 1, Len(@) - 1)]
+    /\ mem' = [mem EXCEPT ![s] = Back(s, @)]
     /\ IF agent[s] # "claude" /\ Len(live[s]) > 0
-       THEN /\ live' = [live EXCEPT ![s] = SubSeq(@, 1, Len(@) - 1)]
+       THEN /\ live' = [live EXCEPT ![s] = Back(s, @)]
             /\ dirty' = dirty \cup Changed(s)
        ELSE UNCHANGED <<live, dirty>>
-    /\ UNCHANGED <<count, agent, ours, exists, log, state, said, home, ctx, links, pc, job, needless>>
+    /\ UNCHANGED <<count, agent, ours, exists, log, state, said, home, ctx, with, links, pc, job, needless>>
 
 Close(s) ==
     /\ state[s] = "open"
     /\ state' = [state EXCEPT ![s] = "closed"]
-    /\ UNCHANGED <<files, mem, said, home, ctx, links, dirty, pc, job, needless>>
+    /\ UNCHANGED <<files, mem, said, home, ctx, with, links, dirty, pc, job, needless>>
 
 -----------------------------------------------------------------------------
-(* Ferry. A link names a session on each side, how much of each log is     *)
-(* already on the other side, and the last turn that is (its tip). Of the  *)
-(* links between a session and an agent, the newest counts.                *)
-
-SideOf(l, s) == IF l.a.id = s THEN l.a ELSE l.b
-PeerOf(l, s) == IF l.a.id = s THEN l.b ELSE l.a
-Naming(s) == {i \in 1..Len(links) : links[i].a.id = s \/ links[i].b.id = s}
-Newest(I) == IF I = {} THEN 0 ELSE CHOOSE i \in I : \A j \in I : j <= i
-Known(s, x) == Newest({i \in Naming(s) : agent[PeerOf(links[i], s).id] = x})
-Side(s, at, tip) == [id |-> s, at |-> at, tip |-> tip]
-Tip(q) == IF q = <<>> THEN 0 ELSE q[Len(q)]
-
-\* What a reader returns for session s from offset `at`.
-News(s, at) == SelectSeq(live[s], LAMBDA t : \E i \in at + 1..Len(log[s]) : log[s][i] = t)
-Rewound(s, tip) == tip # 0 /\ tip \notin Range(live[s])
-
-\* Offset just after turn t in session s.
-UpTo(s, t) == CHOOSE i \in 1..Len(log[s]) : log[s][i] = t
-
-RECURSIVE Common(_, _)
-Common(p, q) == IF p = <<>> \/ q = <<>> \/ Head(p) # Head(q) THEN 0 ELSE 1 + Common(Tail(p), Tail(q))
-
-\* Sessions tied to s by links, directly or through others.
-RECURSIVE Reach(_)
-Reach(S) == LET T == S \cup UNION {{links[i].a.id, links[i].b.id} : i \in {j \in 1..Len(links) : links[j].a.id \in S \/ links[j].b.id \in S}}
-            IN IF T = S THEN S ELSE Reach(T)
+(* Ferry. *)
 
 \* Reads the source, to carry it to agent x. It may be open and may move on right after.
 Look(s, x) ==
@@ -158,7 +188,7 @@ Look(s, x) ==
            last == IF k # 0 THEN k ELSE Newest(Naming(s))
            mine == IF k = 0 THEN Side(s, 0, 0) ELSE SideOf(links[k], s)
        IN job' = [kind |-> "look", src |-> s, to |-> x, k |-> k, new |-> News(s, mine.at),
-                  back |-> last # 0 /\ Rewound(s, SideOf(links[last], s).tip),
+                  back |-> last # 0 /\ Rewound(s, SideOf(links[last], s)),
                   all |-> live[s], end |-> Len(log[s])]
     /\ pc' = "decide"
     /\ dirty' = dirty \ {<<s, x>>}
@@ -170,7 +200,7 @@ Rest == pc' = "idle" /\ job' = NoJob
 \* user took those turns back.
 Holding == {d \in Reach({job.src}) :
     /\ agent[d] = job.to /\ exists[d] /\ live[d] # <<>>
-    /\ \A i \in Naming(d) : ~Rewound(d, SideOf(links[i], d).tip)
+    /\ \A i \in Naming(d) : ~Rewound(d, SideOf(links[i], d))
     /\ IsPrefix(live[d], job.all) \/ (IsPrefix(job.all, live[d]) /\ ~job.back)}
 
 \* Names a new session holding `text`.
@@ -193,7 +223,7 @@ Again == dirty' = dirty \cup {<<job.src, job.to>>}
 
 \* Adds `fresh` to session d, or to a copy when Ferry did not make d.
 Extend(d, fresh, k) ==
-    IF ~ours[d] THEN Make(live[d] \o fresh)
+    IF ~ours[d] /\ ~(CanTake(d) /\ state[d] = "open") THEN Make(live[d] \o fresh)
     ELSE IF state[d] = "open"
     THEN \* Try again once it is closed.
          Again /\ Rest /\ UNCHANGED <<files, links, needless>>
@@ -224,7 +254,7 @@ Decide ==
        ELSE LET peer  == PeerOf(links[job.k], job.src)
                 d     == peer.id
                 moved == News(d, peer.at)
-                back  == job.back \/ Rewound(d, peer.tip)
+                back  == job.back \/ Rewound(d, peer)
                 same  == Common(job.new, moved)
                 fresh == SubSeq(job.new, same + 1, Len(job.new))
                 extra == SubSeq(moved, same + 1, Len(moved))
@@ -299,8 +329,9 @@ Next == User \/ Ferry \/ Crash
 -----------------------------------------------------------------------------
 (* What must hold. *)
 
-\* A session the user started holds only what was said in it.
-OriginalsUntouched == \A s \in Sids : ~ours[s] => \A t \in Range(log[s]) : home[t] = s
+\* A session the user started holds only what was said in it, and what the hook gave along with that.
+OriginalsUntouched == \A s \in Sids : ~ours[s] => \A t \in Range(log[s]) :
+    home[t] = s \/ \E u \in 1..said : home[u] = s /\ t \in Range(with[u])
 
 \* Every turn follows exactly the conversation it was said in: nothing missing, repeated or mixed.
 Faithful == \A s \in Sids : \A i \in 1..Len(live[s]) : SubSeq(live[s], 1, i - 1) = ctx[live[s][i]]

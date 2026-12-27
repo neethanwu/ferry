@@ -9,6 +9,9 @@ pub struct Side {
     path: str
     /// Bytes of the file already carried to the other side.
     offset: u64
+    /// Of what is read from there on, how much is on the other side too: one record can hold several turns.
+    @std.Json(default: true)
+    skip: u64
     /// Last record carried.
     tip: str
     /// Ferry created this session, so it may add to it.

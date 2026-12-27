@@ -1,0 +1,104 @@
+namespace ferry.given
+
+const P: str = "/codex.jsonl"
+const T: str = "/claude.jsonl"
+
+fn there(role: str, text: str) -> str {
+    "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"id\":\"$text\",\"role\":\"$role\",\"content\":[{\"type\":\"text\",\"text\":\"$text\"}]}}\n"
+}
+
+fn here(id: str, parent: str, role: str, text: str) -> str {
+    let up = if parent.len == 0 { "null" } else { "\"$parent\"" }
+    "{\"type\":\"$role\",\"uuid\":\"$id\",\"parentUuid\":$up,\"message\":{\"id\":\"m$id\",\"role\":\"$role\",\"content\":\"$text\"}}\n"
+}
+
+fn told(id: str, parent: str, text: str) -> str {
+    "{\"type\":\"attachment\",\"uuid\":\"$id\",\"parentUuid\":\"$parent\",\"attachment\":{\"type\":\"hook_additional_context\",\"content\":[${ferry.turn.quoted(text)}]}}\n"
+}
+
+fn said(items: Vec<ferry.turn.Item>) -> str {
+    let out: str = ""
+    for it in items {
+        out.push(match it.part { .User { text } => "U:$text ", .Agent { text } => "A:$text ", .Given { .. } => "G ", _ => "? " })
+    }
+    out
+}
+
+/// The log of the other agent: `one` was carried, `two` came after.
+fn begun() -> str { "${there("user", "one")}${there("assistant", "1")}" }
+
+fn hint() -> str {
+    let log = "${begun()}${there("user", "two")}${there("assistant", "2")}"
+    tell(.Codex, [], Span { agent: .Codex, path: P.clone(), from: begun().len, to: log.len, last: 2, tip: "2", after: "b" })
+}
+
+/// An open session in which the user said `three` after `two` was said elsewhere.
+fn open_log() -> str { "${here("a", "", "user", "one")}${here("b", "a", "assistant", "1")}${here("c", "b", "user", "three")}${told("d", "c", hint())}${here("e", "d", "assistant", "3")}" }
+
+fn stored(log: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // What was said there later does not count.
+    std.sys.Fs.write(P, std.bytes.of_str("${begun()}${there("user", "two")}${there("assistant", "2")}${there("user", "later")}"))?
+    std.sys.Fs.write(T, std.bytes.of_str(log))?
+}
+
+fn side(offset: u64, skip: u64, tip: str) -> ferry.link.Side {
+    ferry.link.Side { agent: .Claude, id: "t", path: T.clone(), offset, skip, tip: tip.clone(), ours: false, fed: false, was: "" }
+}
+
+test "turns given to an open session are read where they belong" {
+    provide { std.sys.MemFs } {
+        stored(open_log())?
+        assert said(ferry.carry.read(.Claude, T, 0, "")?.items) == "U:one A:1 U:two A:2 U:three A:3 "
+        let from = "${here("a", "", "user", "one")}${here("b", "a", "assistant", "1")}".len
+        assert said(ferry.carry.news(side(from, 0, "b"))?.items) == "U:two A:2 U:three A:3 "
+        // A cut between those turns and the message they came with.
+        assert said(ferry.carry.news(side(from, 2, "b"))?.items) == "U:three A:3 "
+        assert said(ferry.carry.news(side(from, 1, "b"))?.items) == "A:2 U:three A:3 "
+    }
+}
+
+test "taking the message back takes the turns back that came with it" {
+    provide { std.sys.MemFs } {
+        let from = "${here("a", "", "user", "one")}${here("b", "a", "assistant", "1")}".len
+        stored("${open_log()}${here("f", "b", "user", "instead")}")?
+        assert said(ferry.carry.read(.Claude, T, 0, "")?.items) == "U:one A:1 U:instead "
+        assert ferry.carry.news(side(from, 2, "b"))?.rewound
+    }
+}
+
+test "turns that do not follow on what is above them stay a text" {
+    provide { std.sys.MemFs } {
+        // The user went back to before the first answer, which the hook could not see yet.
+        stored("${here("a", "", "user", "one")}${here("b", "a", "assistant", "1")}${here("c", "a", "user", "three")}${told("d", "c", hint())}")?
+        let got = said(ferry.carry.read(.Claude, T, 0, "")?.items)
+        assert got.starts_with("U:one ") && std.text.contains(got, "U:The user went on") && !std.text.contains(got, "A:2")
+    }
+}
+
+test "without the other session the text has to do" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write(T, std.bytes.of_str(open_log()))?
+        let got = said(ferry.carry.read(.Claude, T, 0, "")?.items)
+        assert std.text.contains(got, "A:1 U:The user went on") && std.text.contains(got, "U:three A:3")
+    }
+}
+
+test "each side can hold turns of the other" {
+    provide { std.sys.MemFs } {
+        // `four` was said in Codex, in a session that was open too and was given `three`.
+        let base = "${begun()}${there("user", "two")}${there("assistant", "2")}"
+        let from = "${here("a", "", "user", "one")}${here("b", "a", "assistant", "1")}".len
+        let back = tell(.Claude, [], Span { agent: .Claude, path: T.clone(), from, to: open_log().len, last: 2, tip: "e", after: "" })
+        std.sys.Fs.write(T, std.bytes.of_str(open_log()))?
+        std.sys.Fs.write(P, std.bytes.of_str("$base${there("user", "four")}{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":${ferry.turn.quoted(back)}}]}}\n${there("assistant", "4")}"))?
+        assert said(ferry.carry.read(.Codex, P, 0, "")?.items) == "U:one A:1 U:two A:2 U:three A:3 U:four A:4 "
+    }
+}
+
+test "what the model is told fits, and the newest turns are in it" {
+    let items: Vec<ferry.turn.Item> = Vec.new()
+    for i in 0..60 { items.push(ferry.turn.Item { at: "", offset: i, id: "", part: .User { text: "message $i ${std.text.repeat("é", 200)}" } }) }
+    let text = tell(.Codex, items, Span { agent: .Codex, path: P.clone(), from: 1, to: 2, last: 60, tip: "", after: "x" })
+    assert text.len <= ROOM && std.text.contains(text, "message 59 ") && !std.text.contains(text, "message 0 ") && std.text.contains(text, "were left out")
+    assert is(text) && after(text) == "x" && plain(text).starts_with("The user went on")
+}

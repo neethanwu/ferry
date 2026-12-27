@@ -8,6 +8,9 @@ pub enum Part {
     /// `args` is the JSON text of the arguments, an object whenever the source had one.
     Call { id: str, name: str, args: str }
     Result { id: str, text: str }
+    /// What ferry's hook told the model along with the user message before it. Only readers make these;
+    /// `ferry.given` puts the turns meant in their place.
+    Given { text: str }
 }
 
 @derive(Eq, Show)
@@ -35,6 +38,9 @@ pub struct Read {
     /// Items at the start that sum those turns up. They read like something the user said.
     summaries: u64
 }
+
+/// An offset past the end of any session.
+pub const END: u64 = 0xffff_ffff_ffff_ffff
 
 const NO_RESULT: str = "[ferry: the call was interrupted, no result was recorded]"
 
@@ -118,6 +124,7 @@ fn weight(p: Part) -> u64 {
         .Agent { text } => text.len,
         .Call { args, .. } => args.len + 64,
         .Result { text, .. } => text.len + 64,
+        .Given { text } => text.len,
     }
 }
 
@@ -199,7 +206,7 @@ pub fn token(s: str, max: u64) -> str {
     if out.len == 0 { "tool" } else { out }
 }
 
-/// Unescaped text content: a string, or a list of blocks.
+/// Unescaped text content: a string, or a list of blocks or strings.
 pub fn text_of(c: std.json.Cursor) -> str fails { std.json.Bad } {
     if c.kind()? is .Str { return c.as_str()? }
     let text: str = ""
@@ -207,7 +214,7 @@ pub fn text_of(c: std.json.Cursor) -> str fails { std.json.Bad } {
     let it = c
     while it.next_elem()? is .Some(b) {
         if text.len > 0 { text.push("\n") }
-        text.push(b.str_or("text", "[ferry: an image or file was not carried over]")?)
+        text.push(if b.kind()? is .Str { b.as_str()? } else { b.str_or("text", "[ferry: an image or file was not carried over]")? })
     }
     text
 }

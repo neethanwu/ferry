@@ -17,6 +17,7 @@ import pty
 import re
 import select
 import shutil
+import signal
 import socketserver
 import sqlite3
 import subprocess
@@ -161,6 +162,14 @@ class World:
                     "HTTPS_PROXY": "http://127.0.0.1:9", "NO_PROXY": "127.0.0.1"}
         self.git("init", "-q")
         self.git("commit", "-q", "--allow-empty", "-m", "first commit")
+
+    def launchd(self):
+        """Puts a stand-in for launchctl first on the path: the real one would reach the login item of this Mac."""
+        os.makedirs(f"{self.dir}/bin")
+        with open(f"{self.dir}/bin/launchctl", "w") as f:
+            f.write(LAUNCHCTL)
+        os.chmod(f"{self.dir}/bin/launchctl", 0o755)
+        self.env["PATH"] = f"{self.dir}/bin:{self.env['PATH']}"
 
     def git(self, *args):
         subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args], cwd=self.work, env=self.env, check=True)
@@ -537,11 +546,7 @@ elif sys.argv[1] == "bootout":
 def in_the_background():
     """`ferry on` keeps agents in line without a terminal, and `ferry off` leaves nothing behind."""
     w = World("on and off")
-    os.makedirs(f"{w.dir}/bin")
-    with open(f"{w.dir}/bin/launchctl", "w") as f:
-        f.write(LAUNCHCTL)
-    os.chmod(f"{w.dir}/bin/launchctl", 0o755)
-    w.env["PATH"] = f"{w.dir}/bin:{w.env['PATH']}"
+    w.launchd()
     item = f"{w.dir}/Library/LaunchAgents/com.neethanwu.ferry.plist"
     assert "off" in w.ferry("status")[1] and "It was not on" in w.ferry("off")[1]
     with Serving(w, "claude", "codex") as s:
@@ -744,11 +749,7 @@ def removed():
         f.write(rc)
     os.chmod(f"{home}/dotfiles/zshrc", 0o640)
     os.symlink("dotfiles/zshrc", f"{home}/.zshrc")
-    os.makedirs(f"{w.dir}/bin")
-    with open(f"{w.dir}/bin/launchctl", "w") as f:
-        f.write(LAUNCHCTL)
-    os.chmod(f"{w.dir}/bin/launchctl", 0o755)
-    w.env["PATH"] = f"{w.dir}/bin:{w.env['PATH']}"
+    w.launchd()
 
     def files():
         return {os.path.relpath(os.path.join(d, n), home) for d, _, names in os.walk(home) for n in names}
@@ -769,6 +770,14 @@ def removed():
 
     w.claude("SAY-one")
     before = files()
+    # Files that only the option for open conversations touches.
+    theirs = [f"{w.dir}/claude/settings.json", f"{w.dir}/codex/config.toml"]
+    with open(theirs[0], "w") as f:
+        f.write('{"theme": "dark"}')
+    were = [open(p).read() for p in theirs]
+    os.makedirs(f"{home}/.ferry")
+    with open(f"{home}/.ferry/settings.json", "w") as f:
+        json.dump({"agents": [{"agent": a, "since": 0} for a in ("Claude", "Codex", "Antigravity")], "folders": [], "scripts": True, "updates": "Never", "open": True}, f)
     install()
     assert "# ferry" in open(f"{home}/.zshrc").read()
     try:
@@ -777,10 +786,13 @@ def removed():
         end = time.time() + 20
         while time.time() < end and not w.logs("codex"):
             time.sleep(0.2)
+        trust(w)
+        assert were[0] != open(theirs[0]).read() and were[1] != open(theirs[1]).read()
+        assert os.path.exists(f"{home}/.gemini/config/hooks.json") and os.path.exists(f"{w.dir}/codex/hooks.json")
         # A program someone else put there needs the PATH line.
         open(f"{home}/.local/bin/other", "w").close()
         code, out = asked(w, [(b"[y/N]", b"n\n")], "uninstall", program=mine)
-        assert code == 1 and "Nothing was removed" in out and "other programs in it" in out and os.path.exists(mine), out
+        assert code == 1 and "Nothing was removed" in out and "other programs in it" in out and "ferry's hook in " in out and os.path.exists(mine), out
         os.remove(f"{home}/.local/bin/other")
         assert w.sh(mine, "uninstall")[0] != 0 and os.path.exists(mine), "removed without asking"
     finally:
@@ -792,6 +804,8 @@ def removed():
     assert os.path.islink(f"{home}/.zshrc") and open(f"{home}/.zshrc").read() == rc
     assert os.stat(f"{home}/.zshrc").st_mode & 0o777 == 0o640
     assert w.logs("codex") and w.logs("claude"), "a conversation was removed"
+    assert were == [open(p).read() for p in theirs], "the agents' settings are not what they were"
+    assert not os.path.exists(f"{home}/.gemini/config") and not os.path.exists(f"{w.dir}/codex/hooks.json"), "a hook was left behind"
     return w.name
 
 
@@ -1037,6 +1051,146 @@ def open_in_antigravity():
     return w.name
 
 
+def trust(w):
+    """Agrees to every hook Codex has, the way its /hooks screen does."""
+    p = subprocess.Popen(["codex", "app-server"], cwd=w.work, env=w.env, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def ask(n, method, **params):
+        p.stdin.write(json.dumps({"id": n, "method": method, "params": params}) + "\n")
+        p.stdin.flush()
+        return next(m["result"] for m in map(json.loads, p.stdout) if m.get("id") == n)
+
+    try:
+        ask(1, "initialize", clientInfo={"name": "replay", "version": "0"})
+        p.stdin.write('{"method":"initialized"}\n')
+        hooks = ask(2, "hooks/list", cwds=[w.work])["data"][0]["hooks"]
+        state = {h["key"]: {"trusted_hash": h["currentHash"]} for h in hooks}
+        ask(3, "config/batchWrite", edits=[{"keyPath": "hooks.state", "value": state, "mergeStrategy": "upsert"}])
+    finally:
+        p.kill()
+        p.wait()
+
+
+def held(w, agent, session):
+    """Makes the session look open in its agent; returns what closes it."""
+    if agent == "claude":
+        path = f"{w.dir}/claude/sessions/{os.getpid()}.json"
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump({"pid": os.getpid(), "sessionId": session, "status": "idle"}, f)
+        return lambda: os.remove(path)
+    path = f"{w.dir}/codex/thread-writer-locks/{session}.lock" if agent == "codex" else f"{w.dir}/.gemini/antigravity-cli/presence/{session}.lock"
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    f = open(path, "w")
+    fcntl.flock(f, fcntl.LOCK_EX)
+    return f.close
+
+
+def left_open(first, second):
+    """With the option on, a conversation that stays open in `first` takes in what is said in `second`."""
+    w = World(f"open in {first}, talking in {second}")
+    w.launchd()
+    os.makedirs(f"{w.dir}/ferry")
+    with open(f"{w.dir}/ferry/settings.json", "w") as f:
+        names = {"claude": "Claude", "codex": "Codex", "agy": "Antigravity"}
+        json.dump({"agents": [{"agent": names[a], "since": 0} for a in (first, second)], "folders": [], "scripts": True, "updates": "Never", "open": True}, f)
+    # The user has hooks of their own in some of the files; Antigravity's is not there at all.
+    config = {"claude": f"{w.dir}/claude/settings.json", "codex": f"{w.dir}/codex/hooks.json", "agy": f"{w.dir}/.gemini/config/hooks.json"}
+    os.makedirs(f"{w.dir}/claude", exist_ok=True)
+    with open(config["claude"], "w") as f:
+        f.write('{\n  "env": {"A": "}"},\n  "hooks": {\n    "UserPromptSubmit": [\n      {"hooks": [{"type": "command", "command": "true"}]}\n    ]\n  }\n}\n')
+    os.chmod(config["claude"], 0o600)
+    with open(config["codex"], "w") as f:
+        f.write('{"hooks": {}}')
+    kept = [config["claude"], config["codex"], f"{w.dir}/codex/config.toml"]
+    before = [open(p).read() for p in kept]
+
+    w.talk(first, "SAY-one")
+    [log] = w.logs(first)
+    a = sid(log)
+
+    def server(what):
+        os.kill(int(open(f"{w.dir}/bin/launchd.pid").read()), what)
+
+    def until(agent, word):
+        end = time.time() + 20
+        while not any(word.encode() in content(p) for p in w.logs(agent)):
+            assert time.time() < end, f"{word} did not reach {agent}: " + open(f"{w.dir}/ferry/serve.log").read()
+            time.sleep(0.2)
+
+    def say(word):
+        """The user's next message in the session they left open. Only one process can hold it."""
+        nonlocal close
+        server(signal.SIGSTOP)
+        close()
+        text = w.talk(first, word, a)
+        close = held(w, first, a)
+        server(signal.SIGCONT)
+        return text
+
+    try:
+        _, said = w.ferry("on")
+        assert ("/hooks there" in said) == ("codex" in (first, second)), said
+        assert "ferry' hook" in open(config[first]).read() and "ferry' hook" in open(config[second]).read()
+        if "codex" in (first, second):
+            trust(w)
+        until(second, "reply to SAY-one")
+        [other] = w.logs(second)
+        b = sid(other)
+        close = held(w, first, a)
+        w.talk(second, "SAY-two USE-TOOL", b)
+        time.sleep(5)
+        assert len(w.logs(first)) == 1, "a copy was made of a session that is open"
+        once(say("SAY-three"), "SAY-one", "SAY-two", "SAY-three")
+        until(second, "reply to SAY-three")
+        text = w.talk(second, "SAY-four", b)
+        once(text, "SAY-one", "SAY-two", "SAY-three", "SAY-four")
+        in_order(text, "SAY-one", "SAY-two", "SAY-three", "reply to SAY-three", "SAY-four")
+        time.sleep(3)
+        # What was given before is still there, and is not given twice.
+        once(say("SAY-five"), "SAY-one", "SAY-two", "SAY-three", "SAY-four", "SAY-five")
+        until(second, "reply to SAY-five")
+        assert len(re.findall("SAY-four", say("SAY-six"))) == 2, "turns were given again"
+        until(second, "reply to SAY-six")
+        time.sleep(3)
+        server(signal.SIGSTOP)
+        close()
+        # A third agent gets the turns where they belong.
+        c, _ = w.ferry("grok", "--no-open", "--session", a)
+        text = w.grok("SAY-seven", c)
+        words = ["one", "two", "three", "four", "five", "six", "seven"]
+        once(text, *[f"SAY-{x}" for x in words])
+        in_order(text, *[y for x in words[:-1] for y in ([f"SAY-{x}"] if x == "two" else [f"SAY-{x}", f"reply to SAY-{x}"])], "SAY-seven")
+        assert len(w.logs(first)) == 1 and len(w.logs(second)) == 1, "extra sessions were left behind"
+
+        def hook(session):
+            what = {"session_id": session, "conversationId": session, "invocationNum": 0, "prompt": "SAY-x"}
+            r = subprocess.run([FERRY, "hook", first], env=w.env, input=json.dumps(what), capture_output=True, text=True)
+            assert r.returncode == 0 and not r.stderr, r.stderr
+            return json.loads(r.stdout)
+
+        # The third agent's turn would be next. Once both sides moved on, it does not follow on what is here.
+        assert "SAY-seven" in json.dumps(hook(a)) and hook("nobody") == {}
+        with open(f"{w.dir}/ferry/settings.json") as f:
+            kept_settings = f.read()
+        with open(f"{w.dir}/ferry/settings.json", "w") as f:
+            f.write(kept_settings.replace('"open": true', '"open": false'))
+        assert "SAY-seven" not in w.talk(first, "SAY-here", a), "the hook ran although it was off"
+        with open(f"{w.dir}/ferry/settings.json", "w") as f:
+            f.write(kept_settings)
+        assert hook(a) == {}, "turns were given that do not fit"
+        # Leaving one agent out takes its hook away, and only that one.
+        w.ferry("off", second)
+        assert "ferry' hook" in open(config[first]).read()
+        assert not os.path.exists(config[second]) or "ferry' hook" not in open(config[second]).read(), "the hook of an agent that is off stayed"
+    finally:
+        server(signal.SIGCONT)
+        w.ferry("off")
+    assert before == [open(p).read() for p in kept], "the agents' settings are not what they were"
+    assert os.stat(config["claude"]).st_mode & 0o777 == 0o600 and not os.path.exists(config["agy"]) and not os.path.exists(f"{w.dir}/ferry/hooks.json")
+    return w.name
+
+
 def nothing_there():
     w = World("empty folder and empty session")
     _, said = w.ferry("codex", "--no-open", ok=False)
@@ -1058,6 +1212,7 @@ def main():
              all_four, open_in_antigravity, all_three, serving_all, both_moved,
              lambda: compacted("claude", "codex"), lambda: compacted("codex", "claude"), still_open, nothing_there, killed_halfway, choosing, asking, in_the_background, chosen, screen, updating, removed,
              lambda: serving("claude", "codex"), lambda: serving("codex", "claude"), lambda: serving("grok", "claude"),
+             lambda: left_open("claude", "codex"), lambda: left_open("codex", "agy"), lambda: left_open("agy", "claude"),
              lambda: serving("agy", "claude"), lambda: serving("codex", "agy"), serving_politely]
     failed = 0
     with ThreadPoolExecutor(6) as pool:

@@ -1,0 +1,29 @@
+namespace ferry.hooks
+
+test "the command does nothing without the program" {
+    let c = command(.Codex, "/it's/ferry", "")
+    assert c == "if [ -x '/it'\\''s/ferry' ]; then '/it'\\''s/ferry' hook codex; else echo '{}'; fi"
+    assert std.text.contains(command(.Claude, "/ferry", "/my home"), "then FERRY_HOME='/my home' '/ferry' hook claude")
+    assert std.text.contains(c, mark(.Codex)) && !std.text.contains(c, mark(.Claude))
+}
+
+test "a hook that was put in and then moved about is still taken out" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        let file = file_of(.Codex)
+        let config = "${std.path.parent(file) ?? ""}/config.toml"
+        let line = command(.Codex, "/ferry", "")
+        std.sys.Fs.make_dir_all(std.path.parent(file) ?? "")?
+        // The user added one of their own after it.
+        let mine = "{\"hooks\": {\"UserPromptSubmit\": [{\"hooks\": [{\"command\": \"mine\"}]}]}}"
+        let new = ferry.splice.add(mine, keys(.Codex), item(.Codex, line)).get()?
+        std.sys.Fs.write(file, std.bytes.of_str(new.text))?
+        std.sys.Fs.write(config, std.bytes.of_str("a = 1\n\n[hooks.state]\n\n[hooks.state.\"$file:user_prompt_submit:1:0\"]\ntrusted_hash = \"x\"\n"))?
+        keep(Book { entries: [Entry { agent: .Codex, file: file.clone(), put: new.put.clone(), made: new.made, fresh: false, folder: false }] })?
+        assert files() == [file.clone()]
+        clear()?
+        assert text_of(file) == mine && text_of(config) == "a = 1\n" && files().len() == 0 && !std.sys.Fs.exists(path())?
+        // A file ferry cannot read is not touched, and the user is told.
+        std.sys.Fs.write(file, std.bytes.of_str("${new.text}}"))?
+        assert try { clear()?; false } catch { ferry.Stop { why, .. } => std.text.contains(why, "not valid JSON"), std.sys.IoError { .. } => false }
+    }
+}

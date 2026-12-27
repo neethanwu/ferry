@@ -159,7 +159,7 @@ fn status(here: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Pro
             for b in others(a) {
                 let k = ferry.carry.known(ledger, s.id, b) ?? continue
                 let mine = ferry.carry.side(ledger.links[k], s.id)
-                let new = ferry.carry.read(a, s.path, mine.offset, mine.tip)?.items
+                let new = ferry.carry.seen(mine, s)?.items
                 if new.len() == 0 { have.push(b) } else { line.push(", ${ferry.carry.count(new)} not in ${title(b)} yet") }
             }
             if ferry.carry.moved_on(ledger, s.id) { line.push(", continued in a newer copy") }
@@ -266,7 +266,8 @@ fn on(a: Vec<str>)
     if w.scripts { set.scripts = true }
     ferry.settings.save(set)?
     start_background()?
-    std.sys.Stdio.write_out("On, also after a restart: ${ferry.settings.say(set)}.\nChange it with ferry settings, stop it with ferry off.\n")?
+    let news = hooks(set)?
+    std.sys.Stdio.write_out("On, also after a restart: ${ferry.settings.say(set)}.\n${news}Change it with ferry settings, stop it with ferry off.\n")?
 }
 
 fn off(a: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Stop } {
@@ -275,12 +276,26 @@ fn off(a: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Proc
         let set = ferry.settings.load()? ?? ferry.settings.plain(installed(), std.time.wall_ns())
         for b in w.agents { ferry.settings.remove(mut set, b) }
         ferry.settings.save(set)?
+        let _ = hooks(set)?
         std.sys.Stdio.write_out("Left out: ${joined(w.agents, "and")}. Conversations you take there yourself are still kept in line.\n")?
         return
     }
     let was = ferry.background.off()?
+    ferry.hooks.clear()?
     let rest = if ferry.background.state()? is .Terminal { " ferry serve is still running in a terminal; stop it there." } else { "" }
     std.sys.Stdio.write_out(if was { "Off.$rest\n" } else { "It was not on.$rest\n" })?
+}
+
+/// Brings the agents' hooks in line with the settings; returns what the user has to know about that.
+fn hooks(set: ferry.settings.Settings) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, Stop } {
+    if !ferry.hooks.wanted(set)? { ferry.hooks.clear()?; return "" }
+    let done = ferry.hooks.apply(set, installed())?
+    let out: str = ""
+    if done.added.len() > 0 { out.push("  ${joined(done.added, "and")} ${if done.added.len() == 1 { "takes" } else { "take" }} new turns into open conversations, from the next time you start ${if done.added.len() == 1 { "it" } else { "them" }}.\n") }
+    if done.added.contains(.Codex) { out.push("  Codex first asks whether you trust ferry's hook: type /hooks there and agree.\n") }
+    if done.added.len() > 0 && ferry.settings.since(set, .Grok) is .Some(_) { out.push("  Grok Build cannot do that; there they arrive once you close the conversation.\n") }
+    for f in done.odd { out.push("  ${short(f)} is not the way ferry expects it, so it was left alone and open conversations there are too.\n") }
+    out
 }
 
 /// `ferry settings`, and the first `ferry on`.
@@ -301,8 +316,10 @@ fn screen(turn_on: bool)
     let next = ferry.panel.settings(s)
     ferry.settings.save(next)?
     if s.on { if !(state is .Terminal) { start_background()? } } else if state is .On { ferry.background.off()? }
+    let news = hooks(next)?
     std.sys.Stdio.write_out("Saved. The background is ${if s.on { "on, also after a restart" } else { "off" }}: ${ferry.settings.say(next)}.\n")?
     if !s.on { return }
+    if news.len() > 0 { std.sys.Stdio.write_out(news)? }
     for k in next.agents {
         let n = ferry.settings.count(s.talks, next, k.agent)
         if n > 0 { std.sys.Stdio.write_out("  $n earlier ${if n == 1 { "conversation goes" } else { "conversations go" }} to ${title(k.agent)} now.\n")? }
@@ -319,8 +336,11 @@ fn serve(a: Vec<str>) -> u8
     set.scripts = w.scripts
     if w.since is .Some(k) { for b in list { ferry.settings.add(mut set, b, ferry.settings.back(k, std.time.wall_ns())) } }
     std.sys.Fs.make_dir_all(ferry.link.dir())?
-    std.sys.Stdio.write_out("Keeping in line: ${ferry.settings.say(if live { ferry.settings.load()? ?? set } else { set })}. Press Ctrl-C to stop.\n")?
-    std.sys.Fs.with_lock(ferry.background.lock_path(), .ExclusiveNonBlocking, || ferry.serve.serve(if live { agents() } else { list }, set, live)) catch {
+    let first = "Keeping in line: ${ferry.settings.say(if live { ferry.settings.load()? ?? set } else { set })}. Press Ctrl-C to stop.\n"
+    std.sys.Fs.with_lock(ferry.background.lock_path(), .ExclusiveNonBlocking, || {
+        std.sys.Stdio.write_out(first)?
+        ferry.serve.serve(if live { agents() } else { list }, set, live)
+    }) catch {
         e => if e.kind is .WouldBlock { fail Stop { why: "ferry serve is already running", on: "" } } else { fail e }
     }
     0
@@ -347,7 +367,7 @@ fn uninstall(a: Vec<str>) -> u8
     let yes = a.len() == 2 && a[1] == "--yes"
     if a.len() > 1 && !yes { fail Stop { why: "unknown option ${a[1]}; see ferry --help", on: "" } }
     let p = ferry.uninstall.plan(std.sys.Process.self_path()?)?
-    if !p.background && p.dir is .None && p.program is .None {
+    if !p.background && p.hooks.len() == 0 && p.dir is .None && p.program is .None {
         std.sys.Stdio.write_out("There is nothing to remove but this program, which was built from source.\n")?
         return 0
     }
@@ -358,6 +378,15 @@ fn uninstall(a: Vec<str>) -> u8
     }
     ferry.uninstall.remove(p)?
     std.sys.Stdio.write_out("ferry is removed.\n")?
+    0
+}
+
+/// What the agents run when the user sends a message. Whatever goes wrong here must not get in the way of that.
+fn hook(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let got = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut got) catch { _ => 0 }) > 0 {}
+    let b: Option<Agent> = if a.len() == 2 { named(a[1]) } else { .None }
+    let _ = try { std.sys.Stdio.write_out("${match b { .Some(x) => ferry.given.answer(x, got.view_of()), .None => "{}" }}\n")? } catch { _ => {} }
     0
 }
 
@@ -375,6 +404,7 @@ fn run(a: Vec<str>) -> u8
     if verb == "off" { off(a)?; return 0 }
     if verb == "settings" { screen(false)?; return 0 }
     if verb == "uninstall" { return uninstall(a)? }
+    if verb == "hook" { return hook(a) }
     if verb == "look" { ferry.update.look()?; return 0 }
     if verb == "update" {
         std.sys.Stdio.write_out(match ferry.update.now()? { .Some(v) => "ferry $v is installed.\n", .None => "ferry $VERSION is the latest.\n" })?
@@ -454,9 +484,11 @@ fn carried(source: Source, to: Agent, wait: bool) -> ferry.carry.Done
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random, std.sys.Clock }
     fails { std.sys.IoError, std.os.Errno, std.Malformed, std.json.Bad, Stop } {
     let said = false
+    let set = ferry.settings.load()?
+    let hooked = match set { .Some(s) => ferry.hooks.takes(s, source.from, to, source.cwd), .None => false }
     loop {
         let shut = try {
-            return std.sys.Fs.with_lock("${ferry.link.dir()}/lock", .Exclusive, || ferry.carry.carry(source.from, to, source.cwd, source.session, true)?)?
+            return std.sys.Fs.with_lock("${ferry.link.dir()}/lock", .Exclusive, || ferry.carry.carry(source.from, to, source.cwd, source.session, true, hooked)?)?
         } catch {
             Stop { why, on } => if !wait || on.len == 0 { fail Stop { why, on } } else { Stop { why: why.clone(), on: on.clone() } },
             _ => ?,
@@ -477,7 +509,7 @@ fn follow(pair: Vec<Agent>, cwd: str) needs { std.sys.Fs, std.sys.Env, std.sys.S
 }
 
 /// `s` as one word for a shell.
-fn quoted(s: str) -> str { "'${std.text.join(std.text.split(s, "'"), "'\\''")}'" }
+pub fn quoted(s: str) -> str { "'${std.text.join(std.text.split(s, "'"), "'\\''")}'" }
 
 extern service Folder {
     fn change(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "chdir";

@@ -21,7 +21,7 @@ fn asked(text: str) -> Vec<ferry.turn.Item> { [item(.User { text: text.clone() }
 fn said_in(r: ferry.turn.Read) -> str {
     let out: str = ""
     for it in r.items {
-        out.push(match it.part { .User { text } => "u:$text ", .Agent { text } => "a:$text ", .Call { id, .. } => "c:$id ", .Result { text, .. } => "r:$text " })
+        out.push(match it.part { .User { text } => "u:$text ", .Agent { text } => "a:$text ", .Call { id, .. } => "c:$id ", .Result { text, .. } => "r:$text ", .Given { .. } => "g " })
     }
     out
 }

@@ -56,7 +56,11 @@ test "Enter saves and Escape does not" {
     let s = sample([.Claude, .Codex])
     press(mut s, terminal.KEY_UP, 1)
     press(mut s, terminal.KEY_RIGHT, 1)
-    assert settings(s).updates == .Install
+    assert settings(s).updates == .Install && !settings(s).open
+    press(mut s, terminal.KEY_UP, 1)
+    assert std.text.contains(screen(mut s), "left alone")
+    press(mut s, ' ', 1)
+    assert settings(s).open && std.text.contains(screen(mut s), "Adds a hook to the agents' settings")
     press(mut s, terminal.KEY_ESCAPE, 1)
     assert !s.saved
     press(mut s, terminal.KEY_ENTER, 1)

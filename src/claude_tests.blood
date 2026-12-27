@@ -17,6 +17,7 @@ fn said(r: ferry.turn.Read) -> str {
             .Agent { text } => "A:$text ",
             .Call { id, .. } => "C:$id ",
             .Result { id, .. } => "R:$id ",
+            .Given { .. } => "G ",
         })
     }
     out

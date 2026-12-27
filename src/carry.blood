@@ -3,12 +3,51 @@
 /// order in which the user, the agents and Ferry can act, including Ferry being killed.
 namespace ferry.carry
 
+/// What a reader makes of the session as it was when it was `to` long, with a hook's additions unopened.
+pub fn raw(a: ferry.Agent, path: str, from: u64, tip: str, to: u64) -> ferry.turn.Read needs { std.sys.Fs } fails { std.sys.IoError } {
+    match a { .Claude => ferry.claude.read(path, from, tip, to)?, .Codex => ferry.codex.read(path, from, tip, to)?, .Grok => ferry.grok.read(path, from, to)?, .Antigravity => ferry.antigravity.read(path, from, tip, to)? }
+}
+
 pub fn read(a: ferry.Agent, path: str, from: u64, tip: str) -> ferry.turn.Read needs { std.sys.Fs } fails { std.sys.IoError } {
-    match a { .Claude => ferry.claude.read(path, from, tip)?, .Codex => ferry.codex.read(path, from, tip)?, .Grok => ferry.grok.read(path, from)?, .Antigravity => ferry.antigravity.read(path, from, tip)? }
+    let r = raw(a, path, from, tip, ferry.turn.END)?
+    r.items = ferry.given.open(r.items, tip, ferry.turn.END)
+    r
+}
+
+/// What was said in a session since it was last carried.
+pub fn news(s: ferry.link.Side) -> ferry.turn.Read needs { std.sys.Fs } fails { std.sys.IoError } {
+    let r = read(s.agent, s.path, s.offset, s.tip)?
+    if s.skip == 0 || r.rewound { return r }
+    let n: u64 = 0
+    while n < r.items.len() && r.items[n].offset == s.offset { n += 1 }
+    // The record the last carry ended in is gone, and what was carried of it with it.
+    if n <= s.skip { r.rewound = true; return r }
+    r.items = rest(r.items, s.skip)
+    r
+}
+
+/// `s` with the first `n` items of what `r` found in it accounted for.
+fn reached(s: ferry.link.Side, r: ferry.turn.Read, n: u64) -> ferry.link.Side {
+    let out = s.clone()
+    out.skip = 0
+    out.offset = r.end
+    if n < r.items.len() {
+        out.offset = r.items[n].offset
+        let k = n
+        while k > 0 && r.items[k - 1].offset == out.offset { k -= 1 }
+        out.skip = n - k + (if k == 0 && out.offset == s.offset { s.skip } else { 0 })
+    }
+    if n > 0 { out.tip = r.items[n - 1].id.clone() }
+    out
 }
 
 pub fn is_open(a: ferry.Agent, id: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     match a { .Claude => ferry.claude.is_open(id)?, .Codex => ferry.codex.is_open(id)?, .Grok => ferry.grok.is_open(id), .Antigravity => ferry.antigravity.is_open(id)? }
+}
+
+/// True while the agent is working on a turn in the session.
+pub fn is_busy(a: ferry.Agent, id: str, path: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    match a { .Claude => ferry.claude.is_busy(id)?, .Codex => ferry.codex.is_busy(id, path)?, .Grok => ferry.grok.is_busy(id, path)?, .Antigravity => ferry.antigravity.is_busy(id, path)? }
 }
 
 /// How far the session goes, in the unit of its offsets: bytes of the log, or steps.
@@ -96,16 +135,12 @@ pub fn search(l: ferry.link.Ledger, id: str, to: ferry.Agent, all: Vec<ferry.tur
             if !std.sys.Fs.exists(s.path)? || rewound(l, s)? { continue }
             let size = size_of(to, s.path)?
             let held = read(to, s.path, 0, "")?
-            let now = ferry.link.Side { agent: to, id: s.id.clone(), path: s.path.clone(), offset: held.end, tip: held.tip.clone(), ours: s.ours, fed: s.fed, was: s.was.clone() }
+            let now = ferry.link.Side { agent: to, id: s.id.clone(), path: s.path.clone(), offset: held.end, skip: 0, tip: held.tip.clone(), ours: s.ours, fed: s.fed, was: s.was.clone() }
             let hit: Option<Found> = if ferry.turn.place(held.items, all) is .Some(n) {
                 .Some(Found { side: now, size, fresh: rest(all, n) })
             } else if !back {
                 match ferry.turn.place(all, held.items) {
-                    .Some(n) => {
-                        now.offset = held.items[n].offset
-                        now.tip = held.items[n - 1].id.clone()
-                        .Some(Found { side: now, size, fresh: Vec.new() })
-                    }
+                    .Some(n) => .Some(Found { side: reached(now, held, n), size, fresh: Vec.new() }),
                     .None => .None,
                 }
             } else { .None }
@@ -118,12 +153,20 @@ pub fn search(l: ferry.link.Ledger, id: str, to: ferry.Agent, all: Vec<ferry.tur
     second
 }
 
+/// The same as `news`, for a session found where `source` says.
+pub fn seen(s: ferry.link.Side, source: ferry.Session) -> ferry.turn.Read needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = s.clone()
+    at.path = source.path.clone()
+    news(at)?
+}
+
 /// Whether the user took back something of session `s` that Ferry had carried.
 fn rewound(l: ferry.link.Ledger, s: ferry.link.Side) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     for k in l.links {
         if !names(k, s.id) { continue }
         let m = side(k, s.id)
-        if read(m.agent, s.path, m.offset, m.tip)?.rewound { return true }
+        m.path = s.path.clone()
+        if news(m)?.rewound { return true }
     }
     false
 }
@@ -159,7 +202,7 @@ struct Draft {
 }
 
 fn made(agent: ferry.Agent, id: str, path: str, tip: str, was: str, move bytes: std.bytes.Bytes) -> Draft {
-    let side = ferry.link.Side { agent, id: id.clone(), path: path.clone(), offset: bytes.len(), tip: tip.clone(), ours: true, fed: true, was: was.clone() }
+    let side = ferry.link.Side { agent, id: id.clone(), path: path.clone(), offset: bytes.len(), skip: 0, tip: tip.clone(), ours: true, fed: true, was: was.clone() }
     Draft { side, bytes: move bytes, chat: std.bytes.Bytes.new(), summary: "", steps: Vec.new(), cwd: "", title: "" }
 }
 
@@ -216,7 +259,7 @@ fn adopt(cwd: str, s: ferry.link.Side, size: u64, items: Vec<ferry.turn.Item>, t
             let id = std.Uuid.v4()?.text()
             let out = ferry.claude.copy(s.path, size, s.id, id)?
             let tip = ferry.claude.write(cwd, id, ferry.claude.leaf_of(out.view_of()), items, text, at, mut out)?
-            let whole = ferry.claude.read(s.path, 0, "")?.items
+            let whole = read(.Claude, s.path, 0, "")?.items
             out.push_str(ferry.claude.titled(id, continued(s, whole)?))
             made(.Claude, id, ferry.claude.path_of(cwd, id), tip, s.id, move out)
         }
@@ -263,7 +306,7 @@ fn add(cwd: str, s: ferry.link.Side, size: u64, items: Vec<ferry.turn.Item>, tex
         let steps = ferry.antigravity.write(items, text, at)
         if is_open(s.agent, s.id)? || !ferry.antigravity.add(s.path, size, steps)? { return .None }
         let last = ferry.antigravity.tip_of(steps, size)
-        return .Some(ferry.link.Side { agent: s.agent, id: s.id.clone(), path: s.path.clone(), offset: size + steps.len(), tip: if last.len > 0 { last } else { s.tip.clone() }, ours: true, fed: true, was: s.was.clone() })
+        return .Some(ferry.link.Side { agent: s.agent, id: s.id.clone(), path: s.path.clone(), offset: size + steps.len(), skip: 0, tip: if last.len > 0 { last } else { s.tip.clone() }, ours: true, fed: true, was: s.was.clone() })
     }
     let out = std.bytes.Bytes.new()
     let chat = std.bytes.Bytes.new()
@@ -285,7 +328,7 @@ fn add(cwd: str, s: ferry.link.Side, size: u64, items: Vec<ferry.turn.Item>, tex
     if s.agent is .Grok { ferry.grok.add_chat(s.path, size, chat.view_of())? }
     let offset = if out.len() > 0 { ferry.tail.append(s.path, out.view_of())? } else { size }
     if s.agent is .Grok { ferry.grok.touch(s.path, at)? }
-    .Some(ferry.link.Side { agent: s.agent, id: s.id.clone(), path: s.path.clone(), offset, tip: if tip.len > 0 { tip } else { s.tip.clone() }, ours: true, fed: true, was: s.was.clone() })
+    .Some(ferry.link.Side { agent: s.agent, id: s.id.clone(), path: s.path.clone(), offset, skip: 0, tip: if tip.len > 0 { tip } else { s.tip.clone() }, ours: true, fed: true, was: s.was.clone() })
 }
 
 /// Outcome of one carry.
@@ -312,51 +355,52 @@ struct Trip {
     before: str
     /// The user takes this conversation there by hand, now or earlier.
     asked: bool
+    /// A session open there takes in new turns by itself, through ferry's hook.
+    hooked: bool
 }
 
 /// Brings agent `to` up to date with the conversation in `source`.
 ///
 /// The first carry creates a session. Later ones add only the new turns. When both sides moved on
 /// since the last one, nothing is merged: the source continues in a new session and the other one
-/// stays as it was.
-pub fn carry(from: ferry.Agent, to: ferry.Agent, cwd: str, source: ferry.Session, by_hand: bool) -> Done
+/// stays as it was. `hooked` says that a session open in `to` takes in new turns through ferry's hook.
+pub fn carry(from: ferry.Agent, to: ferry.Agent, cwd: str, source: ferry.Session, by_hand: bool, hooked: bool) -> Done
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock }
     fails { std.sys.IoError, std.os.Errno, std.Malformed, std.json.Bad, ferry.Stop } {
     let ledger = ferry.link.load()?
     let own = latest(ledger, source.id)
-    let mine = ferry.link.Side { agent: from, id: source.id.clone(), path: source.path.clone(), offset: 0, tip: "", ours: false, fed: false, was: "" }
+    let mine = ferry.link.Side { agent: from, id: source.id.clone(), path: source.path.clone(), offset: 0, skip: 0, tip: "", ours: false, fed: false, was: "" }
     if own is .Some(o) { mine.ours = o.ours; mine.was = o.was.clone() }
-    let trip = Trip { cwd: cwd.clone(), from, to, by_hand, mine, before: "", asked: by_hand || asked(ledger, source.id, to) }
+    let trip = Trip { cwd: cwd.clone(), from, to, by_hand, mine, before: "", asked: by_hand || asked(ledger, source.id, to), hooked }
     for l in ledger.links { if names(l, source.id) { trip.before = l.head.clone() } }
     let back = false
     let forked = false
-    if own is .Some(o) { back = read(from, source.path, o.offset, o.tip)?.rewound }
+    if own is .Some(o) { back = seen(o, source)?.rewound }
     if known(ledger, source.id, to) is .Some(k) {
         let link = ledger.links[k]
         let was = side(link, source.id)
         let theirs = peer(link, source.id)
         trip.before = link.head.clone()
         if std.sys.Fs.exists(theirs.path)? {
-            let new = read(from, source.path, was.offset, was.tip)?
+            let new = seen(was, source)?
             if new.items.len() == 0 && !new.rewound { return idle(trip, ledger, k)? }
             // Taken before the read, so turns added after it are noticed.
             let size = size_of(to, theirs.path)?
-            let moved = read(to, theirs.path, theirs.offset, theirs.tip)?
+            let moved = news(theirs)?
             // Turns on both sides that the ledger does not know: they came through a third agent, or
             // Ferry was killed after adding them.
             let same = if new.rewound || moved.rewound { 0 } else { ferry.turn.common(new.items, moved.items) }
             trip.mine.offset = new.end
             trip.mine.tip = new.tip.clone()
             if same == new.items.len() && !new.rewound {
-                theirs.offset = if same < moved.items.len() { moved.items[same].offset } else { moved.end }
-                theirs.tip = moved.items[same - 1].id.clone()
+                theirs = reached(theirs, moved, same)
                 ledger.links[k] = join(trip, theirs, link.head, link.told)
                 ferry.link.save(ledger)?
                 return idle(trip, ledger, k)?
             }
             if same == moved.items.len() && !new.rewound && !moved.rewound {
                 let fresh = rest(new.items, same)
-                theirs.offset = moved.end
+                theirs = reached(theirs, moved, same)
                 if theirs.ours { return deliver(trip, mut ledger, .Some(k), theirs, size, fresh)? }
                 let all = read(from, source.path, 0, "")?
                 if search(ledger, source.id, to, all.items, back)? is .Some(f) {
@@ -415,6 +459,8 @@ fn deliver(t: Trip, mut ledger: ferry.link.Ledger, k: Option<u64>, theirs: ferry
     let items = ferry.turn.trim(rest(fresh, skip))
     let added = "Added ${turns(items)} from ${ferry.title(t.from)} to"
     if !theirs.ours {
+        // No copy while the hook can bring the turns to the session itself.
+        if t.hooked && !t.by_hand && is_open(t.to, theirs.id)? { fail busy(t, theirs)? }
         let draft = adopt(t.cwd, theirs, theirs.offset, items, note(t.from, git, t.mine.path, skip, t.by_hand))?
         publish(mut ledger, join(t, draft.side, head, t.by_hand), draft)?
         return Done { id: draft.side.id.clone(), said: "$added a copy of the ${ferry.title(t.to)} session.", note: git, moved: true }
@@ -434,7 +480,8 @@ fn busy(t: Trip, theirs: ferry.link.Side) -> ferry.Stop needs { std.sys.Fs, std.
         let s = ferry.Session { id: theirs.id.clone(), path: theirs.path.clone(), modified: 0 }
         ferry.turn.shorten_line(ferry.list.title(t.to, s, read(t.to, theirs.path, 0, "")?.items, ferry.list.titles(t.to))?, 60)
     } else { "" }
-    ferry.Stop { why: "\"$title\" is open in ${ferry.title(t.to)}; close it there first", on: theirs.id.clone() }
+    let how = if t.hooked { " and gets the new turns with your next message there; or close it" } else { "; close it there first" }
+    ferry.Stop { why: "\"$title\" is open in ${ferry.title(t.to)}$how", on: theirs.id.clone() }
 }
 
 /// Nothing to carry. When `ferry serve` made the last carry, a user who switches now is owed the
@@ -447,7 +494,7 @@ fn idle(t: Trip, ledger: ferry.link.Ledger, k: u64) -> Done
     if !t.by_hand || link.told { return done }
     let git = ferry.git.describe(t.cwd, link.head)
     let size = size_of(t.to, theirs.path)?
-    let moved = read(t.to, theirs.path, theirs.offset, theirs.tip)?
+    let moved = news(theirs)?
     if git.len > 0 && theirs.ours && moved.items.len() == 0 && !moved.rewound {
         let text = "[ferry] The user switched here from ${ferry.title(t.from)}.\n$git"
         if extend(t.cwd, theirs, size, Vec.new(), text)? is .Some(s) {
@@ -472,7 +519,7 @@ fn publish(mut ledger: ferry.link.Ledger, link: ferry.link.Link, d: Draft) needs
     std.sys.Fs.write_atomic(d.side.path, d.bytes.view_of())?
 }
 
-fn rest(items: Vec<ferry.turn.Item>, skip: u64) -> Vec<ferry.turn.Item> {
+pub fn rest(items: Vec<ferry.turn.Item>, skip: u64) -> Vec<ferry.turn.Item> {
     let out: Vec<ferry.turn.Item> = Vec.new()
     for i in skip..items.len() { out.push(items[i].clone()) }
     out
@@ -513,10 +560,10 @@ pub fn reaches(l: ferry.link.Ledger, id: str, a: ferry.Agent) -> bool {
 }
 
 /// Whether ferry wrote session `s` and nobody went on with it since.
-pub fn mirror(l: ferry.link.Ledger, a: ferry.Agent, s: ferry.Session) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn mirror(l: ferry.link.Ledger, s: ferry.Session) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let mine = latest(l, s.id) ?? return false
     if !mine.fed { return false }
-    let new = read(a, s.path, mine.offset, mine.tip)?
+    let new = seen(mine, s)?
     new.items.len() == 0 && !new.rewound
 }
 

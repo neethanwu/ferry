@@ -113,7 +113,7 @@ fn row(from: ferry.Agent, to: Option<ferry.Agent>, s: ferry.Session, read: ferry
     r.user = line(r.user)
     r.agent = line(r.agent)
     if ferry.carry.latest(ledger, s.id) is .Some(l) {
-        let new = ferry.carry.read(from, s.path, l.offset, l.tip)?
+        let new = ferry.carry.seen(l, s)?
         if new.items.len() == 0 && !new.rewound {
             if ferry.carry.moved_on(ledger, s.id) { return .None }
             r.mirror = brought(ledger, s.id, l.offset)
@@ -140,11 +140,11 @@ pub fn missing(from: ferry.Agent, to: ferry.Agent, s: ferry.Session, items: Vec<
     needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     if ferry.carry.known(ledger, s.id, to) is .Some(k) {
         let mine = ferry.carry.side(ledger.links[k], s.id)
-        let turns = ferry.carry.count(ferry.carry.read(from, s.path, mine.offset, mine.tip)?.items)
+        let turns = ferry.carry.count(ferry.carry.seen(mine, s)?.items)
         return .Some(gap(turns, ferry.carry.peer(ledger.links[k], s.id))?)
     }
     let l = ferry.carry.latest(ledger, s.id) ?? return .None
-    let back = ferry.carry.read(from, s.path, l.offset, l.tip)?.rewound
+    let back = ferry.carry.seen(l, s)?.rewound
     match ferry.carry.search(ledger, s.id, to, items, back)? { .Some(f) => .Some(gap(ferry.carry.count(f.fresh), f.side)?), .None => .None }
 }
 

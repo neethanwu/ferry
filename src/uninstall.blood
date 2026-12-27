@@ -5,6 +5,8 @@ namespace ferry.uninstall
 /// What there is to take away. Only what is really there is named.
 pub struct Plan {
     background: bool
+    /// Agents' settings that have ferry's hook in them.
+    hooks: Vec<str>
     /// ferry's own folder.
     dir: Option<str>
     /// The program, or `.None` for a build from source.
@@ -36,7 +38,7 @@ pub fn without(text: str, bin: str) -> Option<str> needs { std.sys.Fs } {
 pub fn plan(exe: str) -> Plan needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, ferry.Stop } {
     let state = ferry.background.state()?
     if state is .Terminal { fail ferry.Stop { why: "ferry serve is running in a terminal; stop it there first", on: "" } }
-    let p = Plan { background: !(state is .Off), dir: .None, program: .None, shells: Vec.new(), shared: .None }
+    let p = Plan { background: !(state is .Off), hooks: ferry.hooks.files(), dir: .None, program: .None, shells: Vec.new(), shared: .None }
     if std.sys.Fs.exists(ferry.link.dir())? { p.dir = .Some(ferry.link.dir()) }
     if ferry.update.built(exe) || !exe.ends_with("/ferry") { return p }
     p.program = .Some(exe.clone())
@@ -58,6 +60,7 @@ pub fn plan(exe: str) -> Plan needs { std.sys.Fs, std.sys.Env } fails { std.sys.
 pub fn say(p: Plan) -> str needs { std.sys.Env } {
     let out: str = "This removes:\n"
     if p.background { out.push("  the background and its login item\n") }
+    for f in p.hooks { out.push("  ferry's hook in ${ferry.short(f)}\n") }
     if p.dir is .Some(d) { out.push("  ${ferry.short(d)}, with your settings and the record of what was carried where\n") }
     for f in p.shells { out.push("  the PATH line that the installer added to ${ferry.short(f)}\n") }
     if p.program is .Some(f) { out.push("  ${ferry.short(f)}\n") }
@@ -70,6 +73,8 @@ pub fn say(p: Plan) -> str needs { std.sys.Env } {
 /// The program goes last: until then `ferry uninstall` can be run again.
 pub fn remove(p: Plan) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, ferry.Stop } {
     if p.background { ferry.background.off()? }
+    // Before ferry's folder, which says where they are.
+    ferry.hooks.clear()?
     if p.dir is .Some(d) { clear(d)? }
     if p.program is .Some(exe) {
         let bin = (std.path.parent(exe) ?? "").clone()
@@ -88,6 +93,6 @@ pub fn remove(p: Plan) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys
 /// Empties ferry's folder. One the user chose with FERRY_HOME can hold things that are not ferry's.
 fn clear(dir: str) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     if std.sys.Env.var_non_empty("FERRY_HOME") is .None { std.sys.Fs.remove_tree(dir)?; return }
-    for f in ["links.json", "settings.json", "latest.json", "serve.log", "serve.lock", "lock"] { std.sys.Fs.remove_tree("$dir/$f")? }
+    for f in ["links.json", "settings.json", "latest.json", "serve.log", "serve.lock", "lock", "hooks.json", "hooks.lock"] { std.sys.Fs.remove_tree("$dir/$f")? }
     if std.sys.Fs.list(dir)?.len() == 0 { std.sys.Fs.remove_tree(dir)? }
 }

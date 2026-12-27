@@ -88,10 +88,10 @@ struct Reading {
 
 /// Reads the conversation, or what was said since offset `from`. A compaction shortens only what the
 /// model sees, so the whole conversation is still here.
-pub fn read(path: str, from: u64) -> ferry.turn.Read needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn read(path: str, from: u64, to: u64 = ferry.turn.END) -> ferry.turn.Read needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
-    let size = std.sys.Fs.size(fd)?
+    let size = std.num.min(std.sys.Fs.size(fd)?, to)
     let buf = ferry.tail.slice(fd, from, if size > from { size - from } else { 0 })?
     let data = buf.view_of()
     let r = Reading { items: Vec.new(), prompts: Vec.new(), prompt: 0, low: .None, rewound: false }
@@ -257,6 +257,7 @@ pub fn write(id: str, prompt: u64, size: u64, items: Vec<ferry.turn.Item>, note:
                 show(mut o, id, at, "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"${ferry.turn.token(call, 64)}\",\"title\":${ferry.turn.quoted(name)},\"rawInput\":$input}")
                 tell(mut o, size, "\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"${ferry.turn.token(call, 64)}\",\"name\":\"${ferry.turn.token(name, 64)}\",\"arguments\":${ferry.turn.quoted(input)}}]")
             }
+            .Given { .. } => {}
             .Result { id: call, text } => {
                 show(mut o, id, at, "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"${ferry.turn.token(call, 64)}\",\"status\":\"completed\",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":${ferry.turn.quoted(text)}}}]}")
                 tell(mut o, size, "\"type\":\"tool_result\",\"tool_call_id\":\"${ferry.turn.token(call, 64)}\",\"content\":${ferry.turn.quoted(text)}")

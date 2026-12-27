@@ -59,8 +59,8 @@ curl -fsSL https://github.com/neethanwu/ferry/raw/main/install.sh | sh
 ```
 
 This puts one program, `ferry`, in `/usr/local/bin` or `~/.local/bin` and changes nothing in your agents.
-To remove it, run `ferry uninstall`: the background, the settings, the PATH line and the program all go, and
-your conversations stay.
+To remove it, run `ferry uninstall`: the background, the hooks, the settings, the PATH line and the program all
+go, and your conversations stay.
 
 Releases are built from their tag by [GitHub Actions](.github/workflows/ci.yml) and are not notarized by
 Apple. To build ferry yourself, see [CONTRIBUTING.md](CONTRIBUTING.md#build-and-test).
@@ -145,6 +145,7 @@ The first `ferry on` opens the settings, and `ferry settings` does at any time. 
      [ ] Antigravity      only conversations you take there
    Folders                ‹ all ›
    Sessions of scripts    ‹ left out ›
+   Open conversations     ‹ left alone ›
    New versions           ‹ tell me ›
 ```
 
@@ -156,7 +157,8 @@ The first `ferry on` opens the settings, and `ferry settings` does at any time. 
 
 `ferry serve` does the same in a terminal, until you press Ctrl-C.
 
-- A session you have open is not written to. Its new turns arrive after you close it.
+- A session you have open is not written to. Its new turns arrive after you close it, unless you turn on
+  [open conversations](#open-conversations).
 - Sessions started by `claude -p`, `codex exec`, `grok -p` and `agy -p` are left out unless you include them.
 - Only text is copied, at most about 600 KB of it per conversation and agent.
 - It writes what it did to `~/.ferry/serve.log`: folders and numbers of turns, no conversation text.
@@ -165,6 +167,22 @@ The first `ferry on` opens the settings, and `ferry settings` does at any time. 
 - It can be killed at any time. The next run finishes what was left.
 - The note about branch and commits is added when you switch with a command like `ferry codex`,
   not in the background.
+
+### Open conversations
+
+Set "Open conversations" to "get new turns too" in `ferry settings`, and you no longer have to close a
+conversation to go on with it elsewhere. Leave it open in Claude Code, talk on in Codex, come back: with your
+next message in Claude Code its model is told what was said in Codex. It is off unless you turn it on.
+
+- It works in Claude Code, Codex and Antigravity, while the background is on. Grok Build ignores what a hook
+  adds, so there turns still arrive once you close the conversation.
+- The model gets the new turns, but the screen does not show them. Up to about 9,000 characters are passed on,
+  the newest first and without the output of tools, along with the path of the full log.
+- If both sides moved on, nothing is passed on and the usual rule applies.
+- For this ferry adds one hook to each agent's settings: `~/.claude/settings.json`, `~/.codex/hooks.json` and
+  `~/.gemini/config/hooks.json`. Codex runs it only after you agree to it in `/hooks`.
+- The hooks go again when you turn the option, the agent or the background off, and with `ferry uninstall`.
+  Everything else in those files stays as it is. If you only delete the program, the hooks do nothing.
 
 ### New versions
 
@@ -195,6 +213,8 @@ Not carried: images and attached files, reasoning, and sub-agent transcripts.
 - Sessions you started are only read. The first time a conversation comes back to its original agent,
   ferry continues it in a copy. Everywhere but in Codex the copy is titled "Continued: ...".
 - ferry adds to sessions it created, and only at the end.
+- Your agents' settings are not touched, except for one hook in each if you turn on
+  [open conversations](#open-conversations).
 - If both sides got new turns since the last switch, nothing is merged. The one you are leaving
   continues in a new session and the other stays as it was.
 - ferry holds Codex's own lock while it adds to a Codex session. Claude Code has no such lock. If you
@@ -234,13 +254,15 @@ not touch your sessions. Run it whenever one of them updates.
 `spec/Sync.tla` is a TLA+ model of how ferry keeps sessions in line while the user, the agents and
 ferry itself act in any order. It checks that originals are never written to, that every turn
 follows the conversation it was said in, and that no turn is left behind. Run it when you change
-`src/carry.blood`, with [tla2tools.jar](https://github.com/tlaplus/tlaplus/releases) 1.8.0:
+`src/carry.blood` or `src/given.blood`, with [tla2tools.jar](https://github.com/tlaplus/tlaplus/releases) 1.8.0:
 
 ```
 cd spec
 java -cp tla2tools.jar tlc2.TLC -config Sync.cfg Sync.tla
 java -cp tla2tools.jar tlc2.TLC -config Three.cfg Sync.tla
 java -cp tla2tools.jar tlc2.TLC -config Rest.cfg Sync.tla
+java -cp tla2tools.jar tlc2.TLC -config Hooks.cfg Sync.tla
+java -cp tla2tools.jar tlc2.TLC -config HooksRest.cfg Sync.tla
 ```
 
 ## Contributing

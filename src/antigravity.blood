@@ -123,23 +123,25 @@ pub fn size_of(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } 
 }
 
 /// Reads the conversation, or what was said since step `from`, where `tip` names the last step already
-/// carried. A compaction shortens only what the model sees, so the whole conversation is still here.
-pub fn read(path: str, from: u64, tip: str) -> ferry.turn.Read needs { std.sys.Fs } fails { std.sys.IoError } {
+/// carried. Steps from `to` on do not count. A compaction shortens only what the model sees, so the whole conversation is still here.
+pub fn read(path: str, from: u64, tip: str, to: u64 = ferry.turn.END) -> ferry.turn.Read needs { std.sys.Fs } fails { std.sys.IoError } {
     let first = if from == 0 { 0 } else if tip.len > 0 { index_in(tip) } else { from.to_i64() - 1 }
     let rows = select(path, "SELECT idx, step_type, status, metadata, step_payload FROM steps WHERE idx >= ? ORDER BY idx", first)?
+    let count = rows.len()
+    while count > 0 && number(rows, count - 1, 0).to_u64() >= to { count -= 1 }
     let row: u64 = 0
     if from > 0 {
         // The step carried last has to be there still. Those after it are read again: they were not
         // part of the conversation, and a rewind may have put others in their place.
-        let same = rows.len() > 0 && number(rows, 0, 0) == first && (tip.len == 0 || mark(first, bytes(rows, 0, 3).view_of()) == tip)
+        let same = count > 0 && number(rows, 0, 0) == first && (tip.len == 0 || mark(first, bytes(rows, 0, 3).view_of()) == tip)
         if !same { return ferry.turn.Read { items: Vec.new(), end: from, tip: tip.clone(), rewound: true, compacted: false, summaries: 0 } }
         row = 1
     }
     let asked: u64 = 0
-    for i in row..rows.len() { if number(rows, i, 1) == PROMPT { asked = i } }
+    for i in row..count { if number(rows, i, 1) == PROMPT { asked = i } }
     let items: Vec<ferry.turn.Item> = Vec.new()
-    let end = std.num.max(from, if rows.len() > 0 { number(rows, rows.len() - 1, 0).to_u64() + 1 } else { 0 })
-    for i in row..rows.len() {
+    let end = std.num.max(from, if count > 0 { number(rows, count - 1, 0).to_u64() + 1 } else { 0 })
+    for i in row..count {
         let idx = number(rows, i, 0)
         // Antigravity is still working on this one. A step left behind by a crash has a prompt after it.
         if moving(number(rows, i, 2)) && i >= asked { end = idx.to_u64(); break }
@@ -159,6 +161,14 @@ fn step(kind: i64, id: str, offset: u64, meta: [u8], data: [u8], mut out: Vec<fe
     if kind == PROMPT {
         let text = typed(data)
         if text.len > 0 { out.push(ferry.turn.Item { at, offset, id: id.clone(), part: .User { text } }) }
+        return
+    }
+    if kind == NOTICE {
+        // Antigravity puts a line of its own above what a hook says.
+        let text = ferry.proto.text(data, [114, 1])
+        let from = (std.text.find(text, "\n") ?? 0) + 1
+        let given: str = if ferry.given.is(text) { text } else if from < text.len { text[from..text.len].clone() } else { "" }
+        if ferry.given.is(given) { out.push(ferry.turn.Item { at, offset, id: id.clone(), part: .Given { text: given } }) }
         return
     }
     if kind == REPLY {
@@ -251,6 +261,7 @@ pub fn write(items: Vec<ferry.turn.Item>, note: str, now: str) -> Vec<Step> {
                 ferry.proto.put(mut body, 7, called(id, name, args).view_of())
                 out.push(reply(at, mut body))
             }
+            .Given { .. } => {}
             .Result { text, .. } => {
                 // A result always comes right after its call.
                 if i > 0 { if items[i - 1].part is .Call { id, name, args } { out.push(result(at, id, name, args, text)) } }
