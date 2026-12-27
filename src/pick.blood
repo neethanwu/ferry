@@ -105,9 +105,10 @@ pub fn key(mut s: State, ev: terminal.Event, rx: [u8]) -> tui.Action {
 /// What will happen on Enter, for the row under the cursor.
 fn outcome(r: ferry.list.Row, to: Option<ferry.Agent>) -> str {
     let t = to ?? return r.length.clone()
+    let shut = if r.open { "; open there, close it first" } else { "" }
     if !r.linked { "${r.length}, new to ${ferry.title(t)}" }
     else if r.fresh == 0 { "${r.length}, all in ${ferry.title(t)} already" }
-    else { "${r.length}, ${r.fresh} not in ${ferry.title(t)} yet" }
+    else { "${r.length}, ${r.fresh} not in ${ferry.title(t)} yet$shut" }
 }
 
 pub fn draw(mut s: State, mut v: tui.View<Msg>) {

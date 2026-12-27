@@ -1,7 +1,7 @@
 namespace ferry.target
 
 fn sample(back: bool) -> State {
-    State { title: "Fix the login bug", choices: [Choice { agent: .Codex, has: has(.Some(3)) }, Choice { agent: .Grok, has: has(.None) }, Choice { agent: .Antigravity, has: has(.Some(0)) }], at: 0, back, done: false }
+    State { title: "Fix the login bug", choices: [Choice { agent: .Codex, has: has(.Some(ferry.list.Gap { turns: 3, open: false })) }, Choice { agent: .Grok, has: has(.None) }, Choice { agent: .Antigravity, has: has(.Some(ferry.list.Gap { turns: 0, open: false })) }], at: 0, back, done: false }
 }
 
 fn press(mut s: State, code: u32, mods: u8) -> tui.Action { key(mut s, .Key { code, mods, kind: terminal.KEY_PRESS }) }
@@ -16,6 +16,7 @@ test "every agent says what it has of the conversation" {
     let s = sample(true)
     let shown = screen(mut s)
     for want in ["Continue in", "Fix the login bug", "3 turns to add", "new there", "all there already", "esc back"] { assert std.text.contains(shown, want) }
+    assert has(.Some(ferry.list.Gap { turns: 1, open: true })) == "1 turn to add; open there, close it first"
     let t = sample(false)
     assert std.text.contains(screen(mut t), "esc cancel")
 }

@@ -19,9 +19,14 @@ pub struct State {
     done: bool
 }
 
-/// What an agent that misses `n` turns has; `.None` when it never saw the conversation.
-pub fn has(n: Option<u64>) -> str {
-    match n { .None => "new there", .Some(k) => if k == 0 { "all there already" } else { "${ferry.carry.plural(k)} to add" } }
+/// What an agent has of a conversation; `.None` when it never saw it.
+pub fn has(g: Option<ferry.list.Gap>) -> str {
+    match g {
+        .None => "new there",
+        .Some(k) => if k.turns == 0 { "all there already" }
+            else if k.open { "${ferry.carry.plural(k.turns)} to add; open there, close it first" }
+            else { "${ferry.carry.plural(k.turns)} to add" },
+    }
 }
 
 pub fn key(mut s: State, ev: terminal.Event) -> tui.Action {

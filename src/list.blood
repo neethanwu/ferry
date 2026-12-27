@@ -12,6 +12,8 @@ pub struct Row {
     fresh: u64
     /// The target agent already has a session for this conversation.
     linked: bool
+    /// That session has to be closed before anything can be added to it.
+    open: bool
     /// What was said last, on one line each.
     user: str
     agent: str
@@ -30,7 +32,7 @@ pub fn sessions(a: ferry.Agent, cwd: str, max: u64) -> Vec<ferry.Session> needs 
 /// Conversations that can be carried to `to`, newest first and each one once. Those the user last saw
 /// in `to` itself are left out unless there are no others. Without `to`, every conversation in the folder.
 pub fn rows(to: Option<ferry.Agent>, cwd: str) -> Vec<Row>
-    needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let ledger = ferry.link.load()?
     let all: Vec<Row> = Vec.new()
     let said: Vec<Vec<ferry.turn.Item>> = Vec.new()
@@ -69,16 +71,36 @@ fn held(a: Row, x: Vec<ferry.turn.Item>, b: Row, y: Vec<ferry.turn.Item>) -> boo
     if a.session.modified != b.session.modified { a.session.modified < b.session.modified } else { a.session.id < b.session.id }
 }
 
+/// The folder whose conversations someone in `cwd` means: `cwd` itself or, when it has none, the closest
+/// one above that has. It stays within the repository, and below the home folder.
+pub fn folder(cwd: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    for d in above(cwd, std.sys.Env.var("HOME") ?? "")? { if rows(.None, d)?.len() > 0 { return .Some(d.clone()) } }
+    .None
+}
+
+/// `cwd` and the folders above it that can be the same project, nearest first.
+pub fn above(cwd: str, home: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = [cwd.clone()]
+    let at = cwd.clone()
+    while at != home && !std.sys.Fs.exists("$at/.git")? {
+        let up = (std.path.parent(at) ?? break).clone()
+        if up.len >= at.len || up == "/" || up == home { break }
+        out.push(up.clone())
+        at = up
+    }
+    out
+}
+
 pub fn titles(a: ferry.Agent) -> std.Map<str, str> needs { std.sys.Fs, std.sys.Env } {
     if a is .Codex { ferry.codex.titles() } else { std.Map.new() }
 }
 
 fn row(from: ferry.Agent, to: Option<ferry.Agent>, s: ferry.Session, read: ferry.turn.Read, ledger: ferry.link.Ledger, names: std.Map<str, str>) -> Option<Row>
-    needs { std.sys.Fs } fails { std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     let items = read.items.clone()
     let r = Row {
         from, session: s.clone(), title: title(from, s, items, names)?, turns: ferry.carry.count(items),
-        length: ferry.carry.length(read), fresh: 0, linked: false, user: "", agent: "", mirror: false,
+        length: ferry.carry.length(read), fresh: 0, linked: false, open: false, user: "", agent: "", mirror: false,
     }
     r.fresh = r.turns
     for it in items {
@@ -96,21 +118,34 @@ fn row(from: ferry.Agent, to: Option<ferry.Agent>, s: ferry.Session, read: ferry
             if ferry.carry.moved_on(ledger, s.id) { return .None }
             r.mirror = brought(ledger, s.id, l.offset)
         }
-        if to is .Some(t) { if missing(from, t, s, items, ledger)? is .Some(n) { r.linked = true; r.fresh = n } }
+        if to is .Some(t) { if missing(from, t, s, items, ledger)? is .Some(g) { r.linked = true; r.fresh = g.turns; r.open = g.open } }
     }
     .Some(r)
 }
 
-/// Turns of session `s` that `to` does not have yet, or `.None` when it has nothing of the conversation.
-pub fn missing(from: ferry.Agent, to: ferry.Agent, s: ferry.Session, items: Vec<ferry.turn.Item>, ledger: ferry.link.Ledger) -> Option<u64>
-    needs { std.sys.Fs } fails { std.sys.IoError } {
+pub struct Gap {
+    /// Turns the agent does not have yet.
+    turns: u64
+    /// They cannot be added now: its session is open.
+    open: bool
+}
+
+fn gap(turns: u64, theirs: ferry.link.Side) -> Gap needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    // One the user started is never added to, so it may be open.
+    Gap { turns, open: turns > 0 && theirs.ours && ferry.carry.is_open(theirs.agent, theirs.id)? }
+}
+
+/// What `to` lacks of session `s`, or `.None` when it has nothing of the conversation.
+pub fn missing(from: ferry.Agent, to: ferry.Agent, s: ferry.Session, items: Vec<ferry.turn.Item>, ledger: ferry.link.Ledger) -> Option<Gap>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     if ferry.carry.known(ledger, s.id, to) is .Some(k) {
         let mine = ferry.carry.side(ledger.links[k], s.id)
-        return .Some(ferry.carry.count(ferry.carry.read(from, s.path, mine.offset, mine.tip)?.items))
+        let turns = ferry.carry.count(ferry.carry.read(from, s.path, mine.offset, mine.tip)?.items)
+        return .Some(gap(turns, ferry.carry.peer(ledger.links[k], s.id))?)
     }
     let l = ferry.carry.latest(ledger, s.id) ?? return .None
     let back = ferry.carry.read(from, s.path, l.offset, l.tip)?.rewound
-    match ferry.carry.search(ledger, s.id, to, items, back)? { .Some(f) => .Some(ferry.carry.count(f.fresh)), .None => .None }
+    match ferry.carry.search(ledger, s.id, to, items, back)? { .Some(f) => .Some(gap(ferry.carry.count(f.fresh), f.side)?), .None => .None }
 }
 
 /// Whether the end of session `id`, at `offset`, was written by Ferry without the user asking for it.

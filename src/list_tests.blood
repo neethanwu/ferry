@@ -12,3 +12,14 @@ test "ages read like speech" {
     assert age(0, 12 * day) == "12d ago"
     assert age(0, 90 * day) == "3mo ago"
 }
+
+test "a project's folder is looked for above, but not beyond it" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/me/code/app/src/ui")?
+        assert above("/me/code/app/src", "/me")? == ["/me/code/app/src", "/me/code/app", "/me/code"]
+        std.sys.Fs.make_dir_all("/me/code/app/.git")?
+        assert above("/me/code/app/src/ui", "/me")? == ["/me/code/app/src/ui", "/me/code/app/src", "/me/code/app"]
+        assert above("/me", "/me")? == ["/me"]
+        assert above("/tmp", "/me")? == ["/tmp"]
+    }
+}

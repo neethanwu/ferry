@@ -380,7 +380,12 @@ def still_open():
     with open(f"{w.dir}/codex/thread-writer-locks/{b}.lock", "w") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         _, said = w.ferry("codex", "--no-open", ok=False)
-        assert "close it there first" in said, said
+        assert '"SAY-one" is open in Codex; close it there first' in said, said
+        # The question already says so.
+        code, out = asked(w, [(b"enter open", b"\x1b")])
+        assert code == 130 and "open there, close it first" in out, out
+    code, out = asked(w, [(b"enter open", b"\x1b")])
+    assert "close it first" not in out, out
     b2, _ = w.ferry("codex", "--no-open")
     assert b2 == b
     w.codex("SAY-four", b)
@@ -459,7 +464,7 @@ def asking():
     os.makedirs(bin)
     for name in ("claude", "codex", "grok", "agy"):
         with open(f"{bin}/{name}", "w") as f:
-            f.write(f'#!/bin/sh\necho "opened {name} $*"\n')
+            f.write(f'#!/bin/sh\necho "opened {name} $*"\necho "in $(pwd) $PWD."\n')
         os.chmod(f"{bin}/{name}", 0o755)
     real = w.env["PATH"]
 
@@ -484,6 +489,22 @@ def asking():
     code, out = plain((lst, b"\r"), (where, b"\x1b[A" + b"\r"))
     assert code == 0 and "where it is now" in out and before == [digest(p) for p in w.logs("codex")], out
     assert "SAY-newer" in open(w.logs("grok")[0]).read()
+    # From a folder further down, the project's conversations are meant, and the agent starts there.
+    top, w.work = w.work, f"{w.work}/src/it's deep"
+    os.makedirs(w.work)
+    code, out = plain((lst, b"\r"), (where, b"\r"))
+    assert code == 0 and "No conversations in " in out and f"in {top} {top}." in out, out
+    _, said = w.ferry("codex", "--no-open")
+    assert f"Open it with: cd '{top}' && codex resume" in said, said
+    _, said = w.ferry("status")
+    assert "using " in said and "SAY-newer" in said, said
+    # Inside another agent there is no terminal to open the next one in.
+    _, said = w.ferry("codex")
+    assert "It is ready. Open it in a new terminal" in said and f"cd '{top}' && codex resume" in said, said
+    subprocess.run(["git", "init", "-q"], cwd=w.work, env=w.env, check=True)
+    _, said = w.ferry("codex", "--no-open", ok=False)
+    assert "session with a conversation in" in said, "a repository of its own is another project"
+    w.work = top
     assert plain((lst, b"\x03"))[0] == 130 and plain((lst, b"\r"), (where, b"\x03"))[0] == 130
     return w.name
 

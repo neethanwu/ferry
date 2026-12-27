@@ -78,25 +78,41 @@ fn options(a: Vec<str>) -> Options fails { Stop } {
     o
 }
 
+/// `path` the way people write it.
+fn short(path: str) -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? return path.clone()
+    if path.starts_with("$home/") { "~${path[home.len..path.len]}" } else { path.clone() }
+}
+
+/// Finds the folder whose conversations are meant and says so when it is not this one.
+fn place(cwd: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let dir = ferry.list.folder(cwd)? ?? return .None
+    if dir != cwd { std.sys.Stdio.write_out("No conversations in ${short(cwd)}; using ${short(dir)}.\n")? }
+    .Some(dir)
+}
+
 /// The session to carry: the one asked for, the only one, or the one the user picks. Without a
 /// terminal to ask in, the newest. `.None` when the user cancelled.
 fn choose(to: Agent, cwd: str, pick: str) -> Option<Source>
-    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } fails { std.sys.IoError, std.Malformed, std.json.Bad, Stop } {
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } fails { std.sys.IoError, std.Malformed, std.json.Bad, Stop } {
     if pick.len > 0 {
-        for a in others(to) {
-            for s in ferry.list.sessions(a, cwd, 10_000)? { if s.id == pick { return .Some(Source { from: a, session: s.clone() }) } }
+        for d in ferry.list.above(cwd, std.sys.Env.var("HOME") ?? "")? {
+            for a in others(to) {
+                for s in ferry.list.sessions(a, d, 10_000)? { if s.id == pick { return .Some(Source { from: a, session: s.clone(), cwd: d.clone() }) } }
+            }
         }
         fail Stop { why: "no ${either(others(to))} session $pick in $cwd", on: "" }
     }
-    let rows = ferry.list.rows(.Some(to), cwd)?
-    if rows.len() == 0 { fail Stop { why: "no ${either(others(to))} session with a conversation in $cwd", on: "" } }
-    if rows.len() == 1 || !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { return .Some(source(rows[0])) }
-    match ferry.pick.run(.Some(to), rows, 0)? { .Some(i) => .Some(source(rows[i])), .None => .None }
+    let dir = place(cwd)? ?? cwd.clone()
+    let rows = ferry.list.rows(.Some(to), dir)?
+    if rows.len() == 0 { fail Stop { why: "no ${either(others(to))} session with a conversation in ${short(dir)}", on: "" } }
+    if rows.len() == 1 || !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { return .Some(source(rows[0], dir)) }
+    match ferry.pick.run(.Some(to), rows, 0)? { .Some(i) => .Some(source(rows[i], dir)), .None => .None }
 }
 
-struct Source { from: Agent, session: Session }
+struct Source { from: Agent, session: Session, cwd: str }
 
-fn source(r: ferry.list.Row) -> Source { Source { from: r.from, session: r.session.clone() } }
+fn source(r: ferry.list.Row, cwd: str) -> Source { Source { from: r.from, session: r.session.clone(), cwd: cwd.clone() } }
 
 fn either(list: Vec<Agent>) -> str { joined(list, "or") }
 
@@ -113,7 +129,8 @@ fn joined(list: Vec<Agent>, word: str) -> str {
 /// Sessions of each agent that `ferry status` lists.
 const LISTED: u64 = 5
 
-fn status(cwd: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+fn status(here: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let cwd = place(here)? ?? here.clone()
     let ledger = ferry.link.load()?
     let some = false
     for a in agents() {
@@ -224,7 +241,7 @@ fn serve(a: Vec<str>) -> u8
 }
 
 fn run(a: Vec<str>) -> u8
-    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.ProcSys, std.sys.Random, std.sys.Clock, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.ProcSys, Folder, std.sys.Random, std.sys.Clock, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys }
     fails { std.sys.IoError, std.os.Errno, std.Malformed, std.json.Bad, Stop } {
     if a.len() == 0 && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) { return start(std.sys.Fs.resolve(".")?)? }
     let verb: str = if a.len() == 0 { "--help" } else { a[0].clone() }
@@ -237,19 +254,23 @@ fn run(a: Vec<str>) -> u8
     if verb == "off" { off()?; return 0 }
     let to = named(verb) ?? fail Stop { why: "unknown command $verb; see ferry --help", on: "" }
     let o = options(a)?
+    // Inside another agent, or in a script, there is no terminal to open the next one in.
+    let away = o.open && o.rest.len() == 0 && !(std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1))
+    if away { o.open = false }
     if o.open { find_program(verb)? }
     std.sys.Fs.make_dir_all(ferry.link.dir())?
     let source = choose(to, cwd, o.session)? ?? return 130
-    go(source, to, cwd, o)?
+    go(source, to, cwd, o, away)?
 }
 
 /// Plain `ferry`: asks for the conversation, then for the agent.
 fn start(cwd: str) -> u8
-    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.ProcSys, std.sys.Random, std.sys.Clock, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.ProcSys, Folder, std.sys.Random, std.sys.Clock, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys }
     fails { std.sys.IoError, std.os.Errno, std.Malformed, std.json.Bad, Stop } {
     let here = installed()
     if here.len() < 2 { fail Stop { why: "switching takes two agents; found ${if here.len() == 1 { "only ${title(here[0])}" } else { "none" }}. See ferry --help", on: "" } }
-    let rows = ferry.list.rows(.None, cwd)?
+    let dir = place(cwd)? ?? cwd.clone()
+    let rows = ferry.list.rows(.None, dir)?
     if rows.len() == 0 {
         std.sys.Stdio.write_out("No conversations in this folder yet. Talk to ${joined(here, "or")} here, then run ferry again.\nferry --help shows what else it does.\n")?
         return 0
@@ -271,9 +292,9 @@ fn start(cwd: str) -> u8
         if here.contains(r.from) { choices.push(ferry.target.Choice { agent: r.from, has: "where it is now" }) }
         match ferry.target.run(r.title, choices, at, rows.len() > 1)? {
             .Go { to } => {
-                if to == r.from { open(to, r.session.id, Vec.new())?; return 0 }
+                if to == r.from { open(to, r.session.id, Vec.new(), dir)?; return 0 }
                 std.sys.Fs.make_dir_all(ferry.link.dir())?
-                return go(source(r), to, cwd, Options { session: "", open: true, rest: Vec.new() })?
+                return go(source(r, dir), to, cwd, Options { session: "", open: true, rest: Vec.new() }, false)?
             }
             .Back => {}
             .Cancel => return 130,
@@ -281,16 +302,27 @@ fn start(cwd: str) -> u8
     }
 }
 
-/// Carries `source` to `to` and opens it there, or says how to.
-fn go(source: Source, to: Agent, cwd: str, o: Options) -> u8
-    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.ProcSys, std.sys.Random, std.sys.Clock }
+/// Carries `source` to `to` and opens it there, or says how to. `away` when the user has to do that in
+/// another terminal than `here`.
+fn go(source: Source, to: Agent, here: str, o: Options, away: bool) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.ProcSys, Folder, std.sys.Random, std.sys.Clock }
     fails { std.sys.IoError, std.os.Errno, std.Malformed, std.json.Bad, Stop } {
     // One switch at a time: two would both read the ledger before either wrote it.
-    let done = std.sys.Fs.with_lock("${ferry.link.dir()}/lock", .Exclusive, || ferry.carry.carry(source.from, to, cwd, source.session, true)?)?
+    let done = std.sys.Fs.with_lock("${ferry.link.dir()}/lock", .Exclusive, || ferry.carry.carry(source.from, to, source.cwd, source.session, true)?)?
     std.sys.Stdio.write_out("${done.said}\n")?
     if done.note.len > 0 { std.sys.Stdio.write_out("${done.note}\n")? }
-    if o.open { open(to, done.id, o.rest)? } else { std.sys.Stdio.write_out("Open it with: ${std.text.join(command(to, done.id, o.rest), " ")}\n")? }
+    if o.open { open(to, done.id, o.rest, source.cwd)?; return 0 }
+    let line = std.text.join(command(to, done.id, o.rest), " ")
+    if away || source.cwd != here { line = "cd ${quoted(source.cwd)} && $line" }
+    std.sys.Stdio.write_out(if away { "It is ready. Open it in a new terminal with:\n  $line\n" } else { "Open it with: $line\n" })?
     0
+}
+
+/// `s` as one word for a shell.
+fn quoted(s: str) -> str { "'${std.text.join(std.text.split(s, "'"), "'\\''")}'" }
+
+extern service Folder {
+    fn change(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "chdir";
 }
 
 /// What opens session `id` in agent `a`.
@@ -300,13 +332,15 @@ fn command(a: Agent, id: str, rest: Vec<str>) -> Vec<str> {
     argv
 }
 
-/// Becomes the agent, with session `id` open.
-fn open(a: Agent, id: str, rest: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.ProcSys } fails { std.os.Errno, Stop } {
-    std.sys.exec_replace(find_program(verb(a))?, command(a, id, rest), std.sys.Env.snapshot())?
+/// Becomes the agent, with session `id` open, in the folder of the conversation: agents look for it there.
+fn open(a: Agent, id: str, rest: Vec<str>, cwd: str) needs { std.sys.Fs, std.sys.Env, std.sys.ProcSys, Folder } fails { std.os.Errno, Stop } {
+    let program = find_program(verb(a))?
+    provide { std.mem.Arena } { Folder.change(std.ffi.CStr.from_str(cwd) ?? fail std.os.Errno { code: std.os.EINVAL })? }
+    std.sys.exec_replace(program, command(a, id, rest), std.sys.Env.snapshot().set("PWD", cwd) ?? fail std.os.Errno { code: std.os.EINVAL })?
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.ProcSys, std.sys.Random, std.sys.Clock } {
-    let why = try { return provide { std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } { run(std.os.args())? } } catch {
+    let why = try { return provide { Folder, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } { run(std.os.args())? } } catch {
         Stop { why, .. } => why,
         std.sys.IoError { path, kind } => if kind is .WouldBlock { "$path is being written to right now; try again" } else { "$path: $kind" },
         std.json.Bad => "~/.ferry/links.json is damaged; move it away to start over",

@@ -1,0 +1,5 @@
+namespace ferry
+
+test "a folder is one word in a shell" {
+    assert quoted("/a b/it's") == "'/a b/it'\\''s'"
+}

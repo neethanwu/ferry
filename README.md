@@ -99,9 +99,14 @@ It then only asks if the folder has several conversations:
 
 Conversations of all the other agents are listed together, and one that went through several is listed
 once. The newest is selected, so Enter alone is usually enough. `--session ID` skips the list, and `ferry
-status` shows the IDs. Without a terminal, as in a script, ferry takes the newest.
+status` shows the IDs.
 
-Close the session in the agent you are switching to; the one you are leaving can stay open.
+- Close the conversation in the agent you are switching to; the one you are leaving can stay open. The
+  lists say when it is still open there.
+- In a folder without conversations of its own, ferry uses the closest one above that has some, within the
+  same repository, and opens the agent there.
+- You can also run it inside an agent, such as `! ferry codex` in Claude Code. ferry then takes the newest
+  conversation and prints the command that opens it, for you to run in a new terminal.
 
 ### In the background
 

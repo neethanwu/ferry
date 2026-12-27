@@ -417,14 +417,22 @@ fn deliver(t: Trip, mut ledger: ferry.link.Ledger, k: Option<u64>, theirs: ferry
         publish(mut ledger, join(t, draft.side, head, t.by_hand), draft)?
         return Done { id: draft.side.id.clone(), said: "$added a copy of the ${ferry.title(t.to)} session.", note: git, moved: true }
     }
-    let busy = ferry.Stop { why: "that conversation is open in ${ferry.title(t.to)} (session ${theirs.id}); close it there first", on: theirs.id.clone() }
-    if is_open(t.to, theirs.id)? { fail busy }
+    if is_open(t.to, theirs.id)? { fail busy(t, theirs)? }
     let text = if t.by_hand || skip > 0 { note(t.from, git, t.mine.path, skip, t.by_hand) } else { "" }
-    let now = extend(t.cwd, theirs, size, items, text)? ?? fail busy
+    let now = extend(t.cwd, theirs, size, items, text)? ?? fail busy(t, theirs)?
     let link = join(t, now, head, t.by_hand)
     match k { .Some(i) => { ledger.links[i] = link }, .None => { ledger.links.push(link) } }
     ferry.link.save(ledger)?
     Done { id: now.id.clone(), said: "$added the ${ferry.title(t.to)} session.", note: git, moved: true }
+}
+
+/// Why nothing can be added to `theirs` now. The user is told its title; the server needs only the id.
+fn busy(t: Trip, theirs: ferry.link.Side) -> ferry.Stop needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let title: str = if t.by_hand {
+        let s = ferry.Session { id: theirs.id.clone(), path: theirs.path.clone(), modified: 0 }
+        ferry.turn.shorten_line(ferry.list.title(t.to, s, read(t.to, theirs.path, 0, "")?.items, ferry.list.titles(t.to))?, 60)
+    } else { "" }
+    ferry.Stop { why: "\"$title\" is open in ${ferry.title(t.to)}; close it there first", on: theirs.id.clone() }
 }
 
 /// Nothing to carry. When `ferry serve` made the last carry, a user who switches now is owed the

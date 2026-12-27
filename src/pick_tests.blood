@@ -3,7 +3,7 @@ namespace ferry.pick
 fn row(title: str, turns: u64, fresh: u64, linked: bool, age_s: i64) -> ferry.list.Row {
     ferry.list.Row {
         from: .Claude, session: ferry.Session { id: title.clone(), path: "", modified: 10_000_000_000_000_000 - age_s * 1_000_000_000 },
-        title: title.clone(), turns, length: ferry.carry.plural(turns), fresh, linked, user: "please $title", agent: "", mirror: false,
+        title: title.clone(), turns, length: ferry.carry.plural(turns), fresh, linked, open: false, user: "please $title", agent: "", mirror: false,
     }
 }
 
