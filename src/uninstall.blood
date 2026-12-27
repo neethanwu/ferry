@@ -15,13 +15,22 @@ pub struct Plan {
     shared: Option<str>
 }
 
-/// The lines install.sh adds for programs in `bin`.
-fn lines(bin: str) -> str { "\n# ferry\nexport PATH=\"$bin:$$PATH\"\n" }
+const BEFORE: str = "\n# ferry\nexport PATH=\""
+const AFTER: str = ":$$PATH\"\n"
 
-/// `text` without them, or `.None` when they are not there as they were written.
-pub fn without(text: str, bin: str) -> Option<str> {
-    if !std.text.contains(text, lines(bin)) { return .None }
-    .Some(std.text.replace(text, lines(bin), ""))
+/// `text` without the lines install.sh adds for programs in `bin`, or `.None` when they are not there as
+/// they were written. They can name the folder by another way, through a link.
+pub fn without(text: str, bin: str) -> Option<str> needs { std.sys.Fs } {
+    let parts = std.text.split(text, BEFORE)
+    let out: str = parts[0].clone()
+    let found = false
+    for i in 1..parts.len() {
+        let rest = parts[i]
+        let named: str = rest[0..std.text.find(rest, AFTER) ?? 0].clone()
+        let same = named.len > 0 && (named == bin || (std.sys.Fs.resolve(named) catch { _ => "" }) == bin)
+        if same { found = true; out.push(rest[named.len + AFTER.len..rest.len]) } else { out.push(BEFORE); out.push(rest) }
+    }
+    if found { .Some(out) } else { .None }
 }
 
 pub fn plan(exe: str) -> Plan needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, ferry.Stop } {

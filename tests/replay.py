@@ -759,12 +759,15 @@ def removed():
     mine = f"{home}/.local/bin/ferry"
 
     def install():
-        env = {**w.env, "SHELL": "/bin/zsh", "FERRY_RELEASES": f"file://{release}", "FERRY_BIN_DIR": os.path.dirname(mine)}
+        # Named through a link, while ferry sees where it really is.
+        os.symlink(home, f"{w.dir}/link")
+        env = {**w.env, "SHELL": "/bin/zsh", "FERRY_RELEASES": f"file://{release}", "FERRY_BIN_DIR": f"{w.dir}/link/.local/bin"}
         subprocess.run(["/bin/sh", f"{root}/install.sh"], env=env, check=True, capture_output=True)
 
     w.claude("SAY-one")
     before = files()
     install()
+    assert "# ferry" in open(f"{home}/.zshrc").read()
     try:
         code, out, err = w.sh(mine, "on", "--scripts", "claude", "codex")
         assert code == 0, err

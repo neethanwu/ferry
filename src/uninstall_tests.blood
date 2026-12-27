@@ -1,8 +1,12 @@
 namespace ferry.uninstall
 
 test "only the installer's own lines leave a shell file" {
-    let mine = "a=1\n\n# ferry\nexport PATH=\"/me/bin:$$PATH\"\nb=2\n"
-    assert without(mine, "/me/bin") == .Some("a=1\nb=2\n")
-    assert without(mine, "/other") is .None
-    assert without("export PATH=\"/me/bin:$$PATH\"\n", "/me/bin") is .None
+    provide { std.sys.MemFs } {
+        let mine = "a=1\n\n# ferry\nexport PATH=\"/me/bin:$$PATH\"\nb=2\n"
+        assert without(mine, "/me/bin") == .Some("a=1\nb=2\n")
+        assert without(mine, "/other") is .None
+        assert without("export PATH=\"/me/bin:$$PATH\"\n", "/me/bin") is .None
+        let two = "$mine\n# ferry\nexport PATH=\"/old:$$PATH\"\n"
+        assert without(two, "/me/bin") == .Some("a=1\nb=2\n\n# ferry\nexport PATH=\"/old:$$PATH\"\n")
+    }
 }
