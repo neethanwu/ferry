@@ -1,0 +1,198 @@
+/// `ferry settings`: everything the background does, on one screen.
+namespace ferry.panel
+
+/// Folders offered to choose from.
+const FOLDERS: u64 = 6
+
+pub struct Line { agent: ferry.Agent, installed: bool, on: bool, was: Option<i64>, back: ferry.settings.Back, touched: bool }
+
+pub struct State {
+    /// The background as a whole.
+    on: bool
+    lines: Vec<Line>
+    chosen: bool
+    folders: Vec<str>
+    picked: Vec<bool>
+    scripts: bool
+    updates: ferry.settings.Updates
+    talks: Vec<ferry.settings.Talk>
+    home: str
+    now: i64
+    at: u64
+    saved: bool
+}
+
+enum Row { Power, Agent { i: u64 }, Folders, Folder { i: u64 }, Scripts, Updates }
+
+pub fn state(s: ferry.settings.Settings, on: bool, installed: Vec<ferry.Agent>, talks: Vec<ferry.settings.Talk>, here: str, home: str, now: i64) -> State {
+    let lines: Vec<Line> = Vec.new()
+    for a in ferry.agents() {
+        let was = ferry.settings.since(s, a)
+        lines.push(Line { agent: a, installed: installed.contains(a), on: was is .Some(_) && installed.contains(a), was, back: .Day, touched: false })
+    }
+    let folders = s.folders.clone()
+    let picked: Vec<bool> = Vec.new()
+    for _ in folders { picked.push(true) }
+    // Then this one, then those last talked in.
+    if !ferry.carry.has(folders, here) { folders.push(here.clone()); picked.push(s.folders.len() == 0) }
+    for t in talks {
+        if folders.len() >= FOLDERS { break }
+        if !t.scripted && !ferry.carry.has(folders, t.cwd) { folders.push(t.cwd.clone()); picked.push(false) }
+    }
+    State { on, lines: move lines, chosen: s.folders.len() > 0, folders: move folders, picked: move picked, scripts: s.scripts, updates: s.updates, talks: talks.clone(), home: home.clone(), now, at: 0, saved: false }
+}
+
+/// Before the user has chosen anything: agents they used in the last month are on. Copies in one they
+/// never open would only be in the way.
+pub fn suggest(mut s: State) {
+    for i in 0..s.lines.len() {
+        for t in s.talks { if t.agent == s.lines[i].agent && !t.scripted && t.modified >= ferry.settings.back(.Month, s.now) { s.lines[i].on = s.lines[i].installed } }
+    }
+}
+
+/// The settings as they stand on the screen.
+pub fn settings(s: State) -> ferry.settings.Settings {
+    let out = ferry.settings.Settings { agents: Vec.new(), folders: Vec.new(), scripts: s.scripts, updates: s.updates }
+    for l in s.lines {
+        if !l.on { continue }
+        let from = ferry.settings.back(l.back, s.now)
+        let at = match l.was { .Some(w) => if l.touched { std.num.min(w, from) } else { w }, .None => from }
+        out.agents.push(ferry.settings.Kept { agent: l.agent, since: at })
+    }
+    if s.chosen { for i in 0..s.folders.len() { if s.picked[i] { out.folders.push(s.folders[i].clone()) } } }
+    out
+}
+
+fn rows(s: State) -> Vec<Row> {
+    let out: Vec<Row> = [Row.Power]
+    for i in 0..s.lines.len() { out.push(.Agent { i }) }
+    out.push(.Folders)
+    if s.chosen { for i in 0..s.folders.len() { out.push(.Folder { i }) } }
+    out.push(.Scripts)
+    out.push(.Updates)
+    out
+}
+
+fn turn(i: u64, n: u64, right: bool) -> u64 { if right { (i + 1) % n } else { (i + n - 1) % n } }
+
+/// Space, or an arrow to the side, on the row under the cursor.
+fn change(mut s: State, right: bool, space: bool) {
+    match rows(s)[s.at] {
+        .Power => { s.on = !s.on }
+        .Agent { i } => {
+            if !s.lines[i].installed { return }
+            if space { s.lines[i].on = !s.lines[i].on; return }
+            if !s.lines[i].on { s.lines[i].on = true; return }
+            let all = ferry.settings.backs()
+            // An agent that was on starts from what it has.
+            if s.lines[i].was is .Some(_) && !s.lines[i].touched { s.lines[i].touched = true; s.lines[i].back = .Week; return }
+            for k in 0..all.len() { if all[k] == s.lines[i].back { s.lines[i].back = all[turn(k, all.len(), right)]; return } }
+        }
+        .Folders => {
+            s.chosen = !s.chosen
+            // Choosing none would mean all.
+            if s.chosen { s.picked[0] = true }
+        }
+        .Folder { i } => {
+            s.picked[i] = !s.picked[i]
+            if !s.picked.contains(true) { s.chosen = false; s.at -= i + 1 }
+        }
+        .Scripts => { s.scripts = !s.scripts }
+        .Updates => {
+            let all: Vec<ferry.settings.Updates> = [.Tell, .Install, .Never]
+            for k in 0..3 { if all[k] == s.updates { s.updates = all[turn(k, 3, right)]; return } }
+        }
+    }
+}
+
+pub fn key(mut s: State, ev: terminal.Event) -> tui.Action {
+    match ev {
+        .Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE { return .None }
+            let ctrl = mods & terminal.MOD_CTRL != 0
+            let n = rows(s).len()
+            if code == terminal.KEY_UP || (ctrl && (code == 'p' || code == 'k')) { s.at = turn(s.at, n, false) }
+            else if code == terminal.KEY_DOWN || (ctrl && (code == 'n' || code == 'j')) { s.at = turn(s.at, n, true) }
+            else if code == ' ' { change(mut s, true, true) }
+            else if code == terminal.KEY_RIGHT || code == terminal.KEY_LEFT { change(mut s, code == terminal.KEY_RIGHT, false) }
+            else if code == terminal.KEY_ENTER { s.saved = true; return .Quit }
+            else if code == terminal.KEY_ESCAPE || (ctrl && code == 'c') { return .Quit }
+            else { return .None }
+            .Redraw
+        }
+        _ => .None,
+    }
+}
+
+fn earlier(l: Line) -> str {
+    if l.was is .Some(_) && !l.touched { return "" }
+    match l.back { .Now => "new ones only", .Day => "from the last day", .Week => "from the last week", .Month => "from the last month", .All => "all there are" }
+}
+
+pub fn draw(mut s: State, mut v: tui.View<ferry.pick.Msg>) {
+    let t = v.theme()
+    let set = settings(s)
+    v.col(tui.Box { width: .Fill, height: .Fill, padding: tui.Insets.x(1) }) { mut v =>
+        v.text("ferry settings", .{ bold: true })
+        v.text("")
+        let all = rows(s)
+        for k in 0..all.len() {
+            let left: str = ""
+            let value: str = ""
+            let more: str = ""
+            let dim = false
+            match all[k] {
+                .Power => { left = "Background"; value = if s.on { "‹ on ›" } else { "‹ off ›" } }
+                .Agent { i } => {
+                    let l = s.lines[i]
+                    left = "  ${if l.on { "[x]" } else { "[ ]" }} ${ferry.title(l.agent)}"
+                    if !l.installed { value = "not installed"; dim = true }
+                    else if !l.on { value = "only conversations you take there"; dim = true }
+                    else {
+                        let w = earlier(l)
+                        value = if w.len > 0 { "‹ $w ›" } else { "every conversation" }
+                        let n = ferry.settings.count(s.talks, set, l.agent)
+                        if n > 0 { more = "$n to bring" }
+                    }
+                }
+                .Folders => { left = "Folders"; value = if s.chosen { "‹ only these ›" } else { "‹ all ›" } }
+                .Folder { i } => { left = "  ${if s.picked[i] { "[x]" } else { "[ ]" }} ${ferry.tilde(s.folders[i], s.home)}" }
+                .Scripts => { left = "Sessions of scripts"; value = if s.scripts { "‹ included ›" } else { "‹ left out ›" } }
+                .Updates => { left = "New versions"; value = match s.updates { .Tell => "‹ tell me ›", .Install => "‹ install ›", .Never => "‹ do not look ›" } }
+            }
+            let here = k == s.at
+            let wide = all[k] is .Folder { .. }
+            v.row(tui.Box { width: .Fill, gap: 1, background: if here { t.selected } else { tui.Color {} }, padding: tui.Insets { right: 1 } }) { mut v =>
+                v.text(if here { "▌ $left" } else { "  $left" }, .{ width: if wide { .Fill } else { tui.Sizing.fixed(24) }, bold: here, foreground: if here { t.title.foreground } else { t.text.foreground } })
+                if !wide {
+                    v.text(value, .{ width: .Fill, foreground: if dim { t.faint.foreground } else { t.quiet.foreground } })
+                    v.text(more, .{ foreground: t.link.foreground })
+                }
+            }
+        }
+        v.text("")
+        v.text("  ${help(s)}", .{ foreground: t.quiet.foreground })
+        v.text("")
+        v.text("  ↑↓ move   space on or off   ←→ change   enter save   esc cancel", .{ foreground: t.faint.foreground })
+    }
+}
+
+/// What the row under the cursor does.
+fn help(s: State) -> str {
+    match rows(s)[s.at] {
+        .Power => "Carries finished turns between the agents below, also after a restart.",
+        .Agent { i } => {
+            let l = s.lines[i]
+            if !l.installed { "Install it first; ferry finds it by itself." }
+            else if l.on { "Gets every new conversation. ←→ sets how far back it gets earlier ones." }
+            else { "Off. A conversation you take there with ferry ${ferry.verb(l.agent)} still stays in line." }
+        }
+        .Folders => "Where conversations are kept in line.",
+        .Folder { .. } => "With everything below it.",
+        .Scripts => "Sessions started by claude -p, codex exec, grok -p and agy -p.",
+        .Updates => "Asks GitHub once a day. Nothing about you or your conversations is sent.",
+    }
+}
+
+/// Lines the screen needs at most.
+pub fn height(s: State) -> u64 { 2 + 8 + s.folders.len() + 4 }

@@ -64,7 +64,9 @@ Changes need to keep these true:
 - If both sides moved on, nothing is merged and nothing is lost.
 - It can be killed at any moment, and the next run finishes the job.
 - An agent's own index or settings are never written.
-- ferry makes no network requests, and keeps no conversation text of its own.
+- ferry keeps no conversation text of its own and sends nothing about the user anywhere. Its only request asks
+  GitHub for the latest version, and the user can turn that off.
+- An agent that is off gets no conversation the user did not take there.
 
 ## Adding an agent
 

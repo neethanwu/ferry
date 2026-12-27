@@ -16,6 +16,7 @@ import plistlib
 import pty
 import re
 import select
+import shutil
 import socketserver
 import sqlite3
 import subprocess
@@ -384,8 +385,12 @@ def still_open():
         # The question already says so.
         code, out = asked(w, [(b"enter open", b"\x1b")])
         assert code == 130 and "open there, close it first" in out, out
+        # In a terminal ferry waits until it is closed and goes on.
+        threading.Timer(3, lambda: fcntl.flock(f, fcntl.LOCK_UN)).start()
+        code, out = asked(w, [], "codex", "--no-open")
+        assert code == 0 and "and ferry goes on" in out and "Added 1 turn from Claude Code" in out, out
     code, out = asked(w, [(b"enter open", b"\x1b")])
-    assert "close it first" not in out, out
+    assert "all there already" in out, out
     b2, _ = w.ferry("codex", "--no-open")
     assert b2 == b
     w.codex("SAY-four", b)
@@ -402,13 +407,13 @@ def picked(w, keys, *args):
     return asked(w, [(b"enter continue", keys)], *args)
 
 
-def asked(w, steps, *args):
+def asked(w, steps, *args, program=None):
     """Runs ferry in a terminal and sends the keys of each step once its text has appeared."""
     steps = list(steps)
     pid, fd = pty.fork()
     if pid == 0:
         os.chdir(w.work)
-        os.execve(FERRY, [FERRY, *args], {**w.env, "TERM": "xterm-256color"})
+        os.execve(program or FERRY, ["ferry", *args], {**w.env, "TERM": "xterm-256color"})
     out, seen, end = b"", 0, time.time() + 20
     while time.time() < end:
         if select.select([fd], [], [], 0.1)[0]:
@@ -543,19 +548,34 @@ def in_the_background():
         assert "running in a terminal" in w.ferry("status")[1]
     try:
         _, said = w.ferry("on", "--scripts", "claude", "codex")
-        assert "keeps Claude Code and Codex in line" in said, said
+        assert "On, also after a restart: Claude Code and Codex, in every folder" in said, said
         subprocess.run(["plutil", "-lint", "-s", item], check=True)
-        assert "The background is on." in w.ferry("status")[1]
+        assert "The background is on: Claude Code and Codex, in every folder." in w.ferry("status")[1]
         w.claude("SAY-one")
         end = time.time() + 20
         while time.time() < end and not any(b"SAY-one" in content(p) for p in w.logs("codex")):
             time.sleep(0.2)
         log = open(f"{w.dir}/ferry/serve.log").read()
         assert w.logs("codex"), log
-        # Turning it on again takes the new choice.
-        w.ferry("on", "claude", "grok")
-        with open(item, "rb") as f:
-            assert plistlib.load(f)["ProgramArguments"][1:] == ["serve", "claude", "grok"]
+        # A change counts without a restart: Grok gets the conversation that is there already.
+        before = open(f"{w.dir}/bin/launchd.pid").read()
+        assert "Claude Code, Codex and Grok Build" in w.ferry("on", "grok")[1]
+        end = time.time() + 20
+        while time.time() < end and not w.logs("grok"):
+            time.sleep(0.2)
+        assert w.logs("grok") and before == open(f"{w.dir}/bin/launchd.pid").read(), log
+        # An agent that is off, and one that is not there, are no dead ends.
+        w.ferry("off", "grok")
+        w.ferry("off", "agy")
+        _, said = w.ferry("agy", "--no-open")
+        assert "keeps this conversation in line from now on. For all of them: ferry on agy" in said, said
+        _, said = w.ferry("agy", "--no-open")
+        assert "from now on" not in said, said
+        # The stand-in for launchctl stays first: the real one would reach the login item of this Mac.
+        path, w.env["PATH"] = w.env["PATH"], f"{w.dir}/bin:/usr/bin:/bin"
+        code, said = asked(w, [], "grok")
+        w.env["PATH"] = path
+        assert code != 0 and "Grok Build is not installed" in said and "https://x.ai/cli" in said, said
         os.kill(int(open(f"{w.dir}/bin/launchd.pid").read()), 9)
         time.sleep(0.3)
         assert "not running" in w.ferry("status")[1]
@@ -563,6 +583,150 @@ def in_the_background():
         _, said = w.ferry("off")
     assert said.startswith("Off.") and not os.path.exists(item), said
     assert "The background is off" in w.ferry("status")[1]
+    return w.name
+
+
+def chosen():
+    """The background goes by the settings: agents, how far back, and what the user takes across by hand."""
+    w = World("settings")
+    os.makedirs(f"{w.dir}/ferry")
+
+    def settings(folders=(), **since):
+        agents = [{"agent": a, "since": t} for a, t in since.items()]
+        with open(f"{w.dir}/ferry/new", "w") as f:
+            json.dump({"agents": agents, "folders": list(folders), "scripts": True, "updates": "Never"}, f)
+        os.rename(f"{w.dir}/ferry/new", f"{w.dir}/ferry/settings.json")
+
+    w.claude("SAY-old")
+    later = time.time_ns() + 10**9
+    settings(Claude=later, Codex=later)
+    with Serving(w) as s:
+        time.sleep(1.5)
+        w.claude("SAY-new")
+        s.until("codex", "SAY-new")
+        assert len(w.logs("codex")) == 1 and not w.logs("grok"), "more was brought than asked for"
+        # Further back.
+        settings(Claude=later, Codex=0)
+        old = s.until("codex", "SAY-old")
+        # Taken to Grok by hand, that conversation alone stays in line there, both ways.
+        c, _ = w.ferry("grok", "--no-open", "--session", old)
+        w.codex("SAY-more", old)
+        s.until("grok", "SAY-more")
+        w.grok("SAY-back", c)
+        s.until("codex", "SAY-back")
+        s.until("claude", "SAY-back")
+        assert len(w.logs("grok")) == 1, "Grok got more than was taken there"
+        # Outside the chosen folders nothing new is brought, but that one conversation goes on.
+        settings(["/somewhere/else"], Claude=0, Codex=0)
+        time.sleep(3)
+        w.claude("SAY-private")
+        w.grok("SAY-still", c)
+        s.until("codex", "SAY-still")
+        time.sleep(4)
+        assert not any(b"SAY-private" in content(p) for p in w.logs("codex")), "a folder that was not chosen was carried"
+        # On for the first time, Antigravity gets what is new, not copies of what is old.
+        settings(Claude=0, Codex=0, Antigravity=time.time_ns() + 10**9)
+        s.until("codex", "SAY-private")
+        time.sleep(4)
+        assert not w.logs("agy"), "a fresh copy passed for a new conversation"
+    return w.name
+
+
+def screen():
+    """`ferry settings` in a terminal saves what was chosen."""
+    w = World("settings screen")
+    w.claude("SAY-one")
+    code, out = asked(w, [(b"esc cancel", b"\x1b")], "settings")
+    assert code == 0 and "Nothing changed" in out and not os.path.exists(f"{w.dir}/ferry/settings.json"), out
+    # Background off, then Codex and its row's window, then save.
+    code, out = asked(w, [(b"esc cancel", b"\x1b[B\x1b[B \x1b[C\r")], "settings")
+    assert code == 0 and "Saved. The background is off" in out, out
+    with open(f"{w.dir}/ferry/settings.json") as f:
+        got = json.load(f)
+    assert "Codex" in [k["agent"] for k in got["agents"]] and got["updates"] == "Tell", got
+    code, said = w.ferry("settings")
+    assert "The background is off" in said, said
+    _, said = w.ferry("off", "codex")
+    assert "Left out: Codex" in said and "Codex" not in open(f"{w.dir}/ferry/settings.json").read(), said
+    return w.name
+
+
+class GitHub(http.server.BaseHTTPRequestHandler):
+    """The two addresses of a release that ferry and its installer use."""
+
+    def log_message(self, *_):
+        pass
+
+    def do_HEAD(self):
+        self.server.asked += 1
+        self.send_response(302)
+        self.send_header("Location", f"http://127.0.0.1:{self.server.server_address[1]}/releases/tag/v{self.server.version}")
+        self.end_headers()
+
+    def do_GET(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        name = self.path.rsplit("/", 1)[1]
+        path = f"{root}/install.sh" if name == "install.sh" else f"{self.server.dir}/{name}"
+        self.send_response(200)
+        self.end_headers()
+        with open(path, "rb") as f:
+            self.wfile.write(f.read())
+
+
+def updating():
+    """A newer version is mentioned, installed on request or by itself, and never looked for if not wanted."""
+    w = World("updates")
+    hub = Server(("127.0.0.1", 0), GitHub)
+    hub.asked, hub.version, hub.dir = 0, "0.0.1", f"{w.dir}/release"
+    threading.Thread(target=hub.serve_forever, daemon=True).start()
+    w.env["FERRY_SITE"] = f"http://127.0.0.1:{hub.server_address[1]}"
+    mine = f"{w.dir}/my bin/ferry"
+    os.makedirs(os.path.dirname(mine))
+    shutil.copy(FERRY, mine)
+    os.makedirs(hub.dir)
+    with open(f"{hub.dir}/ferry", "w") as f:
+        f.write("#!/bin/sh\necho ferry 99.0.0\n")
+    os.chmod(f"{hub.dir}/ferry", 0o755)
+    name = "ferry-macos-arm64.tar.gz"
+    subprocess.run(f"tar -czf {name} ferry && shasum -a 256 {name} > {name}.sha256", shell=True, cwd=hub.dir, check=True)
+
+    def terminal():
+        return asked(w, [], "status", program=mine)[1]
+
+    def look(n):
+        end = time.time() + 10
+        while time.time() < end and hub.asked < n:
+            time.sleep(0.1)
+        time.sleep(0.5)
+        assert hub.asked == n, f"asked {hub.asked} times, not {n}"
+
+    assert "is the latest" in w.sh(mine, "update")[1]
+    look(1)
+    hub.version = "99.0.0"
+    assert "is out" not in terminal()
+    look(2)
+    assert "ferry 99.0.0 is out" in terminal()
+    look(2)
+    with open(f"{w.dir}/ferry/settings.json", "w") as f:
+        json.dump({"agents": [], "folders": [], "scripts": False, "updates": "Never"}, f)
+    os.remove(f"{w.dir}/ferry/latest.json")
+    assert "is out" not in terminal()
+    look(2)
+    code, out, err = w.sh(mine, "update")
+    assert code == 0 and "ferry 99.0.0 is installed" in out and "99.0.0" in w.sh(mine)[1], out + err
+    look(3)
+    shutil.copy(FERRY, mine)
+    with open(f"{w.dir}/ferry/settings.json", "w") as f:
+        json.dump({"agents": [], "folders": [], "scripts": False, "updates": "Install"}, f)
+    # As short as the background may have it.
+    w.env["PATH"] = "/usr/bin:/bin"
+    terminal()
+    end = time.time() + 10
+    while time.time() < end and "99.0.0" not in w.sh(mine, "--version")[1]:
+        time.sleep(0.2)
+    assert "99.0.0" in w.sh(mine, "--version")[1], "the update was not installed by itself"
+    assert not os.path.exists(f"{w.dir}/.zshrc"), "an update changed the shell's files"
+    hub.shutdown()
     return w.name
 
 
@@ -827,7 +991,7 @@ def main():
     cases = [lambda: round_trip("claude", "codex"), lambda: round_trip("codex", "claude"), lambda: round_trip("claude", "grok"),
              lambda: round_trip("grok", "codex"), lambda: round_trip("claude", "agy"), lambda: round_trip("agy", "codex"), lambda: round_trip("agy", "grok"),
              all_four, open_in_antigravity, all_three, serving_all, both_moved,
-             lambda: compacted("claude", "codex"), lambda: compacted("codex", "claude"), still_open, nothing_there, killed_halfway, choosing, asking, in_the_background,
+             lambda: compacted("claude", "codex"), lambda: compacted("codex", "claude"), still_open, nothing_there, killed_halfway, choosing, asking, in_the_background, chosen, screen, updating,
              lambda: serving("claude", "codex"), lambda: serving("codex", "claude"), lambda: serving("grok", "claude"),
              lambda: serving("agy", "claude"), lambda: serving("codex", "agy"), serving_politely]
     failed = 0

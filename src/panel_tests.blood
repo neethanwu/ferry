@@ -1,0 +1,64 @@
+namespace ferry.panel
+
+const NOW: i64 = 1_800_000_000_000_000_000
+
+fn talk(a: ferry.Agent, cwd: str, days: i64) -> ferry.settings.Talk {
+    ferry.settings.Talk { agent: a, cwd: cwd.clone(), modified: NOW - days * ferry.settings.DAY_NS, scripted: false, held: [a] }
+}
+
+fn sample(on: Vec<ferry.Agent>) -> State {
+    state(ferry.settings.plain(on, NOW), true, [.Claude, .Codex, .Grok], [talk(.Claude, "/me/app", 0), talk(.Claude, "/me/site", 5), talk(.Codex, "/me/app", 90)], "/me/app", "/me", NOW)
+}
+
+fn press(mut s: State, code: u32, times: u64) { for _ in 0..times { key(mut s, .Key { code, mods: 0, kind: terminal.KEY_PRESS }) } }
+
+fn screen(mut s: State) -> str {
+    let app = tui.TestApp.new<ferry.pick.Msg>(90, height(s).to_u16())
+    app.draw { mut v => draw(mut s, mut v) }
+    app.text()
+}
+
+test "at first only agents in use are on" {
+    let s = sample([])
+    suggest(mut s)
+    assert s.lines[0].on && !s.lines[1].on && !s.lines[2].on
+}
+
+test "an agent is turned on with its earlier conversations" {
+    let s = sample([.Claude, .Codex])
+    assert std.text.contains(screen(mut s), "only conversations you take there") && std.text.contains(screen(mut s), "not installed")
+    press(mut s, terminal.KEY_DOWN, 3)
+    press(mut s, ' ', 1)
+    assert std.text.contains(screen(mut s), "from the last day") && std.text.contains(screen(mut s), "1 to bring")
+    press(mut s, terminal.KEY_RIGHT, 1)
+    assert std.text.contains(screen(mut s), "from the last week") && std.text.contains(screen(mut s), "2 to bring")
+    assert ferry.settings.since(settings(s), .Grok) == .Some(ferry.settings.back(.Week, NOW))
+    // The others stay as they were.
+    assert ferry.settings.since(settings(s), .Codex) == .Some(NOW - ferry.settings.DAY_NS)
+    press(mut s, terminal.KEY_DOWN, 1)
+    press(mut s, ' ', 1)
+    assert ferry.settings.since(settings(s), .Antigravity) is .None
+}
+
+test "folders are chosen from those in use, and none chosen means all" {
+    let s = sample([.Claude, .Codex])
+    press(mut s, terminal.KEY_DOWN, 5)
+    press(mut s, ' ', 1)
+    let shown = screen(mut s)
+    assert std.text.contains(shown, "[x] ~/app") && std.text.contains(shown, "[ ] ~/site")
+    assert settings(s).folders == ["/me/app"]
+    press(mut s, terminal.KEY_DOWN, 1)
+    press(mut s, ' ', 1)
+    assert settings(s).folders.len() == 0 && s.at == 5
+}
+
+test "Enter saves and Escape does not" {
+    let s = sample([.Claude, .Codex])
+    press(mut s, terminal.KEY_UP, 1)
+    press(mut s, terminal.KEY_RIGHT, 1)
+    assert settings(s).updates == .Install
+    press(mut s, terminal.KEY_ESCAPE, 1)
+    assert !s.saved
+    press(mut s, terminal.KEY_ENTER, 1)
+    assert s.saved
+}

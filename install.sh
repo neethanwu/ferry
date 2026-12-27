@@ -6,6 +6,8 @@
 # Downloads the latest release, checks it against its published checksum and puts the `ferry`
 # command on your PATH. It changes nothing in your agents. Run it again any time to update.
 set -eu
+# The background runs with a short PATH; these hold the system's own tools.
+PATH="$PATH:/usr/bin:/bin:/usr/sbin:/sbin"
 
 releases=${FERRY_RELEASES:-https://github.com/neethanwu/ferry/releases/latest/download}
 bin_dir=${FERRY_BIN_DIR:-}
@@ -43,6 +45,8 @@ if [ -f "$HOME/Library/LaunchAgents/com.neethanwu.ferry.plist" ]; then
 fi
 
 say "Installed $version in $bin_dir."
+# An update leaves your shell's files alone.
+[ -z "${FERRY_UPDATE:-}" ] || exit 0
 case ":$PATH:" in
   *":$bin_dir:"*) ;;
   *)

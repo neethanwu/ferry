@@ -28,6 +28,9 @@ pub struct Link {
     head: str
     /// The user made the last carry; false when `ferry serve` did it in the background.
     told: bool
+    /// The user took the conversation across by hand at some point, so it stays in line even where the
+    /// background is off for one of the two agents.
+    asked: bool
 }
 
 @derive(std.Json)

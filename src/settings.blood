@@ -1,0 +1,141 @@
+/// What the background keeps in line, and what ferry does about new versions. The running server reads
+/// this every round, so a change counts at once.
+namespace ferry.settings
+
+@derive(Copy, Eq, std.Json)
+pub enum Updates {
+    /// Look once a day and say so.
+    Tell
+    /// Look once a day and install.
+    Install
+    Never
+}
+
+@derive(std.Json)
+pub struct Kept {
+    agent: ferry.Agent
+    /// Conversations that did not change after this moment are not brought to the agent, in nanoseconds
+    /// since 1970. Moving it back brings earlier ones.
+    since: i64
+}
+
+@derive(std.Json)
+pub struct Settings {
+    /// Agents that get every conversation. The others only keep those the user took there.
+    agents: Vec<Kept>
+    /// Folders that count, with everything below them. Empty when all do.
+    folders: Vec<str>
+    /// Also sessions started by `claude -p` and the like.
+    scripts: bool
+    updates: Updates
+}
+
+pub const DAY_NS: i64 = 86_400_000_000_000
+
+pub fn path() -> str needs { std.sys.Env } { "${ferry.link.dir()}/settings.json" }
+
+/// `.None` until the user has chosen.
+pub fn load() -> Option<Settings> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, ferry.Stop } {
+    if !std.sys.Fs.exists(path())? { return .None }
+    let s: Settings = try { std.json.decode<Settings>(std.sys.Fs.read_text(path())?)? } catch {
+        std.json.Bad => fail ferry.Stop { why: "${path()} is damaged; move it away to start over", on: "" },
+        std.Malformed { .. } => fail ferry.Stop { why: "${path()} is damaged; move it away to start over", on: "" },
+        _ => ?,
+    }
+    .Some(s)
+}
+
+pub fn save(s: Settings) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(ferry.link.dir())?
+    std.sys.Fs.write_atomic(path(), std.bytes.of_str(std.json.encode_pretty(s)))?
+}
+
+/// What applies before the user has chosen: these agents, with the last day's conversations.
+pub fn plain(agents: Vec<ferry.Agent>, now: i64) -> Settings {
+    let list: Vec<Kept> = Vec.new()
+    for a in agents { list.push(Kept { agent: a, since: now - DAY_NS }) }
+    Settings { agents: move list, folders: Vec.new(), scripts: false, updates: .Tell }
+}
+
+pub fn since(s: Settings, a: ferry.Agent) -> Option<i64> {
+    for k in s.agents { if k.agent == a { return .Some(k.since) } }
+    .None
+}
+
+/// Turns agent `a` on. One that was on already only ever gets more.
+pub fn add(mut s: Settings, a: ferry.Agent, from: i64) {
+    for i in 0..s.agents.len() {
+        if s.agents[i].agent == a { s.agents[i].since = std.num.min(s.agents[i].since, from); return }
+    }
+    s.agents.push(Kept { agent: a, since: from })
+}
+
+pub fn remove(mut s: Settings, a: ferry.Agent) {
+    let left: Vec<Kept> = Vec.new()
+    for k in s.agents { if k.agent != a { left.push(k.clone()) } }
+    s.agents = move left
+}
+
+pub fn covers(s: Settings, cwd: str) -> bool {
+    for f in s.folders { if cwd == f || cwd.starts_with("$f/") { return true } }
+    s.folders.len() == 0
+}
+
+/// How far back earlier conversations are brought to an agent.
+@derive(Copy, Eq)
+pub enum Back { Now, Day, Week, Month, All }
+
+pub fn backs() -> Vec<Back> { [.Now, .Day, .Week, .Month, .All] }
+pub fn word(b: Back) -> str { match b { .Now => "none", .Day => "day", .Week => "week", .Month => "month", .All => "all" } }
+pub fn back(b: Back, now: i64) -> i64 {
+    match b { .Now => now, .Day => now - DAY_NS, .Week => now - 7 * DAY_NS, .Month => now - 30 * DAY_NS, .All => 0 }
+}
+
+/// One conversation the background could bring somewhere.
+pub struct Talk {
+    agent: ferry.Agent
+    cwd: str
+    modified: i64
+    scripted: bool
+    /// Agents that have it, this one included.
+    held: Vec<ferry.Agent>
+}
+
+/// Every conversation, once: what ferry wrote itself and nobody went on with stands for another one.
+pub fn talks(agents: Vec<ferry.Agent>) -> Vec<Talk>
+    needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let ledger = ferry.link.load()?
+    let out: Vec<Talk> = Vec.new()
+    for a in agents {
+        for s in ferry.serve.all(a)? {
+            if ferry.carry.mirror(ledger, a, s) catch { std.sys.IoError { .. } => true } { continue }
+            let about = ferry.serve.about(a, s.path) catch { std.sys.IoError { .. } => continue }
+            let f = about ?? continue
+            let held: Vec<ferry.Agent> = [a]
+            for id in ferry.carry.tied(ledger, s.id) { for l in ledger.links { for x in [l.a.clone(), l.b.clone()] { if x.id == id && !held.contains(x.agent) { held.push(x.agent) } } } }
+            out.push(Talk { agent: a, cwd: f.cwd.clone(), modified: s.modified, scripted: f.scripted, held: move held })
+        }
+    }
+    out.sort_by { a, b => b.modified.cmp(a.modified) }
+    out
+}
+
+/// How many conversations agent `to` would get with settings `s`.
+pub fn count(all: Vec<Talk>, s: Settings, to: ferry.Agent) -> u64 {
+    let from = since(s, to) ?? return 0
+    let n: u64 = 0
+    for t in all {
+        if t.modified >= from && since(s, t.agent) is .Some(_) && !t.held.contains(to) && covers(s, t.cwd) && (s.scripts || !t.scripted) { n += 1 }
+    }
+    n
+}
+
+/// The settings in a sentence.
+pub fn say(s: Settings) -> str needs { std.sys.Env } {
+    let names: Vec<ferry.Agent> = Vec.new()
+    for k in s.agents { names.push(k.agent) }
+    if names.len() < 2 { return "only conversations you carry yourself" }
+    let where: Vec<str> = Vec.new()
+    for f in s.folders { where.push(ferry.short(f)) }
+    "${ferry.joined(names, "and")}, ${if where.len() == 0 { "in every folder" } else { "in ${std.text.join(where, ", ")}" }}"
+}

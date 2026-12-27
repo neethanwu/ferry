@@ -6,9 +6,6 @@ namespace ferry.serve
 const EVERY_MS: i64 = 2_000
 /// A file must be left alone this long first: a turn's last records are written one by one.
 const SETTLED_NS: i64 = 1_500_000_000
-/// Conversations this recent when the server starts are carried too.
-const RECENT_NS: i64 = 86_400_000_000_000
-
 /// What became of one changed session.
 enum Seen {
     /// Dealt with until it changes again.
@@ -19,17 +16,42 @@ enum Seen {
     Waiting { on: str }
 }
 
-pub fn serve(agents: Vec<ferry.Agent>, scripts: bool)
+/// Rounds between two looks at whether it is time to ask for a new version.
+const HOUR: u64 = 1_800
+
+pub fn all(a: ferry.Agent) -> Vec<ferry.Session> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    match a { .Claude => ferry.claude.all()?, .Codex => ferry.codex.all()?, .Grok => ferry.grok.all()?, .Antigravity => ferry.antigravity.all()? }
+}
+
+pub fn about(a: ferry.Agent, path: str) -> Option<ferry.About> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    match a { .Claude => ferry.claude.about(path)?, .Codex => ferry.codex.about(path)?, .Grok => ferry.grok.about(path)?, .Antigravity => ferry.antigravity.about(path)? }
+}
+
+/// Runs until it is stopped. With `live` the user's settings count, and changes to them at once; `set`
+/// is for when there are none.
+pub fn serve(agents: Vec<ferry.Agent>, set: ferry.settings.Settings, live: bool)
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random, std.sys.Clock } {
-    let since = std.time.wall_ns() - RECENT_NS
+    let now = set.clone()
+    let text = std.json.encode(now)
     let done: std.Map<str, i64> = std.Map.new()
     let waiting: std.Map<str, str> = std.Map.new()
+    let round: u64 = 0
     while true {
+        if live {
+            // Settings that cannot be read leave the last ones in force.
+            let read = ferry.settings.load() catch { _ => .None }
+            if read is .Some(s) {
+                let t = std.json.encode(s)
+                if t != text { now = s.clone(); text = t; done = std.Map.new(); waiting = std.Map.new() }
+            }
+            if round % HOUR == 0 { ferry.update.look_later() }
+        }
+        round += 1
         for a in agents {
             // A folder can disappear while it is being listed; the next round sees what is left.
-            let list = try { match a { .Claude => ferry.claude.all()?, .Codex => ferry.codex.all()?, .Grok => ferry.grok.all()?, .Antigravity => ferry.antigravity.all()? } } catch { std.sys.IoError { .. } => continue }
+            let list = all(a) catch { std.sys.IoError { .. } => continue }
             for s in list {
-                if s.modified < since || std.time.wall_ns() - s.modified < SETTLED_NS { continue }
+                if std.time.wall_ns() - s.modified < SETTLED_NS { continue }
                 for to in agents {
                     if to == a { continue }
                     let trip = "${ferry.verb(to)} ${s.path}"
@@ -38,7 +60,7 @@ pub fn serve(agents: Vec<ferry.Agent>, scripts: bool)
                         if ferry.carry.is_open(to, on) catch { std.sys.IoError { .. } => false } { continue }
                     }
                     waiting.insert(trip.clone(), "")
-                    match step(a, to, s, scripts) {
+                    match step(a, to, s, now) {
                         .Done => { done.insert(trip, s.modified) }
                         .Busy => {}
                         .Waiting { on } => { waiting.insert(trip, on.clone()) }
@@ -51,21 +73,26 @@ pub fn serve(agents: Vec<ferry.Agent>, scripts: bool)
 }
 
 /// Looks at one changed session, on behalf of agent `to`. Trouble with it is reported and does not stop the others.
-fn step(a: ferry.Agent, to: ferry.Agent, s: ferry.Session, scripts: bool) -> Seen
+fn step(a: ferry.Agent, to: ferry.Agent, s: ferry.Session, set: ferry.settings.Settings) -> Seen
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random, std.sys.Clock } {
     let why: str = try {
+        let ledger = ferry.link.load()?
+        let there = ferry.carry.reaches(ledger, s.id, to)
+        let from = ferry.settings.since(set, to)
+        let recent = from is .Some(f) && s.modified >= f && ferry.settings.since(set, a) is .Some(_)
+        if !there && !recent { return .Done }
         let busy = match a { .Claude => ferry.claude.is_busy(s.id)?, .Codex => ferry.codex.is_busy(s.id, s.path)?, .Grok => ferry.grok.is_busy(s.id, s.path)?, .Antigravity => ferry.antigravity.is_busy(s.id, s.path)? }
         if busy { return .Busy }
-        let ledger = ferry.link.load()?
         let known: Option<str> = .None
         for l in ledger.links { if l.a.id == s.id || l.b.id == s.id { known = .Some(l.cwd.clone()) } }
         let cwd: str = match known {
             .Some(c) => c.clone(),
-            .None => {
-                let found = match a { .Claude => ferry.claude.about(s.path)?, .Codex => ferry.codex.about(s.path)?, .Grok => ferry.grok.about(s.path)?, .Antigravity => ferry.antigravity.about(s.path)? }
-                match found { .Some(f) => if f.scripted && !scripts { return .Done } else { f.cwd }, .None => return .Done }
-            }
+            .None => match about(a, s.path)? { .Some(f) => if f.scripted && !set.scripts { return .Done } else { f.cwd }, .None => return .Done },
         }
+        if !wanted(ledger, set, a, s.id, cwd) || !wanted(ledger, set, to, s.id, cwd) { return .Done }
+        // A copy ferry made says nothing about how old the conversation is, so it does not bring it
+        // anywhere new. The session it was made from does.
+        if !there && ferry.carry.mirror(ledger, a, s)? { return .Done }
         // Without its folder a session cannot be opened anywhere.
         if !std.sys.Fs.exists(cwd)? { return .Done }
         let out = std.sys.Fs.with_lock("${ferry.link.dir()}/lock", .Exclusive, || ferry.carry.carry(a, to, cwd, s, false)?)?
@@ -80,6 +107,12 @@ fn step(a: ferry.Agent, to: ferry.Agent, s: ferry.Session, scripts: bool) -> See
     }
     std.sys.Stdio.eprintln("${clock()}  ${ferry.title(a)} session ${s.id}: $why")
     .Done
+}
+
+/// Whether the conversation of session `id` is to be kept in line in agent `a`: the background is on for
+/// that agent and folder, or the user took it there.
+fn wanted(l: ferry.link.Ledger, set: ferry.settings.Settings, a: ferry.Agent, id: str, cwd: str) -> bool {
+    (ferry.settings.since(set, a) is .Some(_) && ferry.settings.covers(set, cwd)) || ferry.carry.asked(l, id, a)
 }
 
 fn clock() -> str needs { std.sys.Clock } {

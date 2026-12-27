@@ -70,12 +70,10 @@ fn settles(running: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock
     false
 }
 
-/// Starts `ferry serve` with `args` now and at every login. `path` is where it finds the agents.
-pub fn on(args: Vec<str>, path: str)
+/// Starts `ferry serve` now and at every login. `path` is where it finds the agents.
+pub fn on(path: str)
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, ferry.Stop } {
-    if state()? is .Terminal { fail ferry.Stop { why: "ferry serve is running in a terminal; stop it there first", on: "" } }
     let program: Vec<str> = [std.sys.Process.self_path()?, "serve"]
-    for a in args { program.push(a.clone()) }
     off()?
     std.sys.Fs.make_dir_all(ferry.link.dir())?
     // Only the current run is worth reading.

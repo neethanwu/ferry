@@ -15,7 +15,7 @@
   <img alt="macOS 15 or later" src="https://img.shields.io/badge/macOS-15%2B-0C0E0D?logo=apple&logoColor=white">
   <img alt="Apple silicon" src="https://img.shields.io/badge/Apple-silicon-0C0E0D">
   <img alt="Built with Blood" src="https://img.shields.io/badge/built%20with-Blood-0C0E0D">
-  <img alt="No account, no network requests" src="https://img.shields.io/badge/no%20account-no%20network%20requests-0C0E0D">
+  <img alt="No account, no analytics" src="https://img.shields.io/badge/no%20account-no%20analytics-0C0E0D">
 </p>
 
 <p align="center">
@@ -51,7 +51,7 @@ curl -fsSL https://github.com/neethanwu/ferry/raw/main/install.sh | sh
 ```
 
 This puts one program, `ferry`, in `/usr/local/bin` or `~/.local/bin` and changes nothing in your agents.
-Run it again to update. To remove ferry, run `ferry off` and delete the program and `~/.ferry`.
+To remove ferry, run `ferry off` and delete the program and `~/.ferry`.
 
 Releases are built from their tag by [GitHub Actions](.github/workflows/ci.yml) and are not notarized by
 Apple. To build ferry yourself, see [CONTRIBUTING.md](CONTRIBUTING.md#build-and-test).
@@ -108,26 +108,47 @@ status` shows the IDs.
 - You can also run it inside an agent, such as `! ferry codex` in Claude Code. ferry then takes the newest
   conversation and prints the command that opens it, for you to run in a new terminal.
 
+If you carry a conversation to an agent where it is still open, ferry asks you to close it there and goes on
+by itself once you have.
+
 ### In the background
 
 ```
-ferry on     [--scripts] [AGENT...]
-ferry off
+ferry settings
+ferry on     [AGENT...] [--since none|day|week|month|all] [--scripts]
+ferry off    [AGENT...]
 ferry status
 ```
 
-`ferry on` watches the agents you have installed and carries every finished turn to the others, in every
-folder, until you run `ferry off`. It is a login item, so it is back after a restart. Each conversation then
-shows up in every agent's own session list, so `claude --resume`, `codex resume`, `grok --resume` or
-`/resume` in `agy` picks it up without ferry. When it starts, it also carries the conversations of the last
-24 hours. To leave an agent out, name the ones you want: `ferry on claude codex`. Run `ferry on` again after
-installing another agent.
+`ferry on` carries every finished turn to the other agents, so a conversation is in each agent's own list and
+`claude --resume`, `codex resume`, `grok --resume` or `/resume` in `agy` picks it up without ferry. It is a
+login item, so it is back after a restart. `ferry off` stops it.
+
+The first `ferry on` opens the settings, and `ferry settings` does at any time. Changes count at once:
+
+```
+ ferry settings
+
+   Background             ‹ on ›
+     [x] Claude Code      every conversation
+     [x] Codex            every conversation
+ ▌   [x] Grok Build       ‹ from the last week ›                  14 to bring
+     [ ] Antigravity      only conversations you take there
+   Folders                ‹ all ›
+   Sessions of scripts    ‹ left out ›
+   New versions           ‹ tell me ›
+```
+
+- An agent that is on gets every new conversation, and earlier ones as far back as you choose. `ferry on grok
+  --since week` does the same without the screen.
+- An agent that is off gets nothing by itself. Take a conversation there with `ferry grok`, and that one stays
+  in line from then on.
+- You can keep it to some folders.
 
 `ferry serve` does the same in a terminal, until you press Ctrl-C.
 
 - A session you have open is not written to. Its new turns arrive after you close it.
-- Sessions started by `claude -p`, `codex exec`, `grok -p` and `agy -p` are left out unless you pass
-  `--scripts`.
+- Sessions started by `claude -p`, `codex exec`, `grok -p` and `agy -p` are left out unless you include them.
 - Only text is copied, at most about 600 KB of it per conversation and agent.
 - It writes what it did to `~/.ferry/serve.log`: folders and numbers of turns, no conversation text.
 - macOS may ask whether ferry may look into Documents or Desktop. It asks Git there for the current commit;
@@ -135,6 +156,17 @@ installing another agent.
 - It can be killed at any time. The next run finishes what was left.
 - The note about branch and commits is added when you switch with a command like `ferry codex`,
   not in the background.
+
+### New versions
+
+Once a day, when you use ferry or while it runs in the background, it asks GitHub for the number of the latest
+release and tells you if there is a newer one. `ferry update` installs it. In `ferry settings` you can have new
+versions installed by themselves, or turn this off; then ferry makes no request at all unless you run `ferry
+update`.
+
+The request is a plain one for a public page, made with `curl`. GitHub sees your IP address, as with any
+visit, and nothing else about you. The code is in [`src/update.blood`](src/update.blood). Downloads are checked
+against the checksum published with the release.
 
 ## What is carried
 
@@ -165,8 +197,9 @@ Not carried: images and attached files, reasoning, and sub-agent transcripts.
   another one, so quit `agy` rather than only leaving the conversation.
 - Links between sessions are kept in `~/.ferry/links.json`: ids, paths, offsets and a commit id, no
   conversation text.
-- ferry makes no network requests. The agent you open sends the carried conversation to its own
-  provider, as it does with any session.
+- ferry sends nothing about you or your conversations anywhere. Its only request is the one for
+  [new versions](#new-versions). The agent you open sends the carried conversation to its own provider, as it
+  does with any session.
 
 ## Why Blood
 

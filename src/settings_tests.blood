@@ -1,0 +1,41 @@
+namespace ferry.settings
+
+const NOW: i64 = 1_800_000_000_000_000_000
+
+fn talk(a: ferry.Agent, cwd: str, days: i64, scripted: bool, held: Vec<ferry.Agent>) -> Talk { Talk { agent: a, cwd: cwd.clone(), modified: NOW - days * DAY_NS, scripted, held: held.clone() } }
+
+test "settings survive the disk, and a damaged file is named" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        assert load()? is .None
+        let s = plain([.Claude, .Grok], NOW)
+        s.folders.push("/a")
+        save(s)?
+        let t = load()?.get()?
+        assert t.agents.len() == 2 && since(t, .Grok) == .Some(NOW - DAY_NS) && since(t, .Codex) is .None
+        assert covers(t, "/a") && covers(t, "/a/b") && !covers(t, "/ab")
+        std.sys.Fs.write(path(), [123u8])?
+        assert try { load()?; false } catch { ferry.Stop { why, .. } => std.text.contains(why, "damaged"), std.sys.IoError { .. } => false }
+    }
+}
+
+test "an agent that is on only ever gets more" {
+    let s = plain([.Claude], NOW)
+    add(mut s, .Claude, NOW)
+    assert since(s, .Claude) == .Some(NOW - DAY_NS)
+    add(mut s, .Claude, 0)
+    add(mut s, .Codex, NOW)
+    assert since(s, .Claude) == .Some(0) && since(s, .Codex) == .Some(NOW)
+    remove(mut s, .Claude)
+    assert s.agents.len() == 1
+}
+
+test "only what an agent would really get is counted" {
+    let all: Vec<Talk> = [talk(.Claude, "/a", 0, false, [.Claude]), talk(.Claude, "/a", 3, false, [.Claude]), talk(.Claude, "/b", 0, false, [.Claude]),
+        talk(.Claude, "/a", 0, true, [.Claude]), talk(.Claude, "/a", 0, false, [.Claude, .Codex]), talk(.Grok, "/a", 0, false, [.Grok])]
+    let s = plain([.Claude, .Codex], NOW)
+    assert count(all, s, .Codex) == 2
+    s.folders.push("/a")
+    assert count(all, s, .Codex) == 1
+    add(mut s, .Codex, back(.Week, NOW))
+    assert count(all, s, .Codex) == 2 && count(all, s, .Grok) == 0
+}
