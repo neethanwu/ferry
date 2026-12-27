@@ -20,7 +20,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # The version pinned in package.blood, with the installer of that same version.
       - name: Install Blood
         run: |
@@ -28,6 +28,7 @@ jobs:
           curl -fsSL "https://github.com/anomalyco/blood/raw/v$version/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
           sh "$RUNNER_TEMP/install.sh" --version "$version"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
       - run: blood check
       - run: blood test
       - run: blood build ferry.main -o build/ferry
@@ -37,7 +38,7 @@ jobs:
           test "$(build/ferry --version)" = "ferry $version"
           case "$GITHUB_REF" in refs/tags/*) test "$GITHUB_REF_NAME" = "v$version" ;; esac
       - run: scripts/test-install.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release
           path: build/release
@@ -51,12 +52,12 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # Without this the tag arrives without its message.
           ref: ${{ github.ref }}
           fetch-depth: 0
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: release
           path: build/release

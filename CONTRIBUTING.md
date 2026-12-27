@@ -24,6 +24,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 Then, in your clone of ferry:
 
 ```sh
+blood pkg fetch
 blood check
 blood test
 blood build ferry.main -o build/ferry
