@@ -1,0 +1,370 @@
+/// Grok Build sessions: a folder `~/.grok/sessions/<working folder>/<id>/` for each.
+///
+/// `updates.jsonl` only grows and is what the interface shows. `chat_history.jsonl` is what the model
+/// sees, and Grok rewrites it after a rewind or a compaction. Ferry reads the first and writes both.
+namespace ferry.grok
+
+pub fn home() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("GROK_HOME") is .Some(d) { return d }
+    "${std.sys.Env.var("HOME") ?? ""}/.grok"
+}
+
+fn root() -> str needs { std.sys.Env } { "${home()}/sessions" }
+
+/// Sessions started in `cwd`.
+pub fn sessions(cwd: str) -> Vec<ferry.Session> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let out: Vec<ferry.Session> = Vec.new()
+    if folder_of(cwd)? is .Some(dir) { if std.sys.Fs.exists(dir)? { gather(dir, mut out)? } }
+    out.sort_by { a, b => b.modified.cmp(a.modified) }
+    out
+}
+
+/// Sessions of every folder.
+pub fn all() -> Vec<ferry.Session> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let out: Vec<ferry.Session> = Vec.new()
+    if !std.sys.Fs.exists(root())? { return out }
+    for e in std.sys.Fs.list(root())? { if e.kind is .Dir { gather("${root()}/${e.name}", mut out)? } }
+    out
+}
+
+fn gather(dir: str, mut out: Vec<ferry.Session>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(dir)? {
+        // A name with a dot is one Ferry has not finished writing.
+        if !(e.kind is .Dir) || e.name.starts_with(".") { continue }
+        let path = "$dir/${e.name}/updates.jsonl"
+        if !std.sys.Fs.exists(path)? { continue }
+        out.push(ferry.Session { id: e.name.clone(), path: path.clone(), modified: std.sys.Fs.stat(path)?.modified.ns })
+    }
+}
+
+/// Where the sessions of `cwd` are kept. `.None` when the path is too long to be a folder name and
+/// Grok has not been used there: only Grok knows the short name it would pick.
+fn folder_of(cwd: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let name = encoded(cwd)
+    if name.len <= 255 { return .Some("${root()}/$name") }
+    if !std.sys.Fs.exists(root())? { return .None }
+    for e in std.sys.Fs.list(root())? {
+        let dir = "${root()}/${e.name}"
+        let whole = std.sys.Fs.read_text("$dir/.cwd") catch { _ => continue }
+        if std.text.trim(whole) == cwd { return .Some(dir) }
+    }
+    .None
+}
+
+/// `s` with every byte but letters, digits and `-_.~` written as `%XX`.
+fn encoded(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out: str = ""
+    for i in 0..s.len {
+        let b = std.text.byte(s, i)
+        if std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '~' { out.push_byte(b); continue }
+        out.push("%")
+        out.push_byte(std.text.byte(hex, (b / 16).to_u64()))
+        out.push_byte(std.text.byte(hex, (b % 16).to_u64()))
+    }
+    out
+}
+
+fn summary_of(path: str) -> str { "${std.path.parent(path) ?? "."}/summary.json" }
+fn chat_of(path: str) -> str { "${std.path.parent(path) ?? "."}/chat_history.jsonl" }
+
+/// The folder the session was started in, and whether a script started it. `.None` for a sub-agent.
+pub fn about(path: str) -> Option<ferry.About> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.sys.Fs.read_text(summary_of(path)) catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, _ => return .None }
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(text))
+        let cwd = c.field("info")?.str_or("cwd", "")?
+        let kind = c.opt_str("session_kind")? ?? ""
+        if cwd.len == 0 || !(kind == "" || kind == "headless" || kind == "fork") { .None } else { .Some(ferry.About { cwd, scripted: kind == "headless" }) }
+    } catch { std.json.Bad => .None }
+}
+
+pub fn title_of(path: str) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(summary_of(path)) catch { _ => return "" }
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(text))
+        let own = c.opt_str("generated_title")? ?? ""
+        if own.len > 0 { own } else { c.opt_str("session_summary")? ?? "" }
+    } catch { std.json.Bad => "" }
+}
+
+/// Items with the number of the prompt each belongs to, which is what a rewind refers to.
+struct Reading {
+    items: Vec<ferry.turn.Item>
+    prompts: Vec<u64>
+    prompt: u64
+    /// First prompt seen; rewinding past it takes back something read earlier.
+    low: Option<u64>
+    rewound: bool
+}
+
+/// Reads the conversation, or what was said since offset `from`. A compaction shortens only what the
+/// model sees, so the whole conversation is still here.
+pub fn read(path: str, from: u64) -> ferry.turn.Read needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    let buf = ferry.tail.slice(fd, from, if size > from { size - from } else { 0 })?
+    let data = buf.view_of()
+    let r = Reading { items: Vec.new(), prompts: Vec.new(), prompt: 0, low: .None, rewound: false }
+    let at: u64 = 0
+    let end: u64 = 0
+    while at < data.len() {
+        let nl = std.bytes.find_byte(data, at, data.len(), '\n')
+        if nl >= data.len() { break }
+        if nl > at { try { record(std.json.Cursor.new(data[at..nl]), from + at, from > 0, mut r)? } catch { std.json.Bad => {} } }
+        at = nl + 1
+        end = at
+    }
+    let (done, upto) = ferry.turn.settle(r.items, from + end)
+    ferry.turn.Read { items: move done, end: upto, tip: "", rewound: r.rewound }
+}
+
+fn record(c: std.json.Cursor, offset: u64, partial: bool, mut r: Reading) fails { std.json.Bad } {
+    let p = c.field("params")?
+    let u = p.field("update")?
+    let kind = u.str_or("sessionUpdate", "")?
+    if kind == "rewind_marker" {
+        let to = u.u64_or("target_prompt_index", 0)?
+        while r.prompts.len() > 0 && r.prompts[r.prompts.len() - 1] >= to {
+            r.prompts.truncate(r.prompts.len() - 1)
+            r.items.truncate(r.items.len() - 1)
+        }
+        let seen = match r.low { .Some(n) => to >= n, .None => false }
+        if partial && !seen { r.rewound = true }
+        r.prompt = to
+        return
+    }
+    let ms: i64 = match p.opt_field("_meta")? { .Some(m) => m.u64_or("agentTimestampMs", 0)?.to_i64(), .None => 0 }
+    let at = ferry.turn.stamp(if ms > 0 { ms * 1_000_000 } else { c.u64_or("timestamp", 0)?.to_i64() * 1_000_000_000 })
+    if kind == "user_message_chunk" {
+        let n: u64 = match u.opt_field("_meta")? { .Some(m) => m.opt_u64("promptIndex")? ?? r.prompt, .None => r.prompt }
+        if r.low is .None { r.low = .Some(n) }
+        r.prompt = n + 1
+        push(mut r, n, at, offset, .User { text: said(u)? })
+        return
+    }
+    let n = if r.prompt > 0 { r.prompt - 1 } else { 0 }
+    if kind == "agent_message_chunk" {
+        let text = said(u)?
+        if text.len > 0 { push(mut r, n, at, offset, .Agent { text }) }
+        return
+    }
+    if kind != "tool_call" && kind != "tool_call_update" { return }
+    let id = u.str_or("toolCallId", "")?
+    if kind == "tool_call" {
+        let name: str = match u.opt_field("_meta")? {
+            .Some(m) => match m.opt_field("x.ai/tool")? { .Some(t) => t.str_or("name", "tool")?, .None => u.str_or("title", "tool")? },
+            .None => u.str_or("title", "tool")?,
+        }
+        let args: str = match u.opt_field("rawInput")? {
+            .Some(a) => { let raw = a.raw()?; std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => "{}" } }
+            .None => "{}",
+        }
+        push(mut r, n, at, offset, .Call { id: id.clone(), name, args })
+    }
+    let status = u.opt_str("status")? ?? ""
+    if status == "completed" || status == "failed" { push(mut r, n, at, offset, .Result { id, text: output(u)? }) }
+}
+
+fn push(mut r: Reading, prompt: u64, at: str, offset: u64, part: ferry.turn.Part) {
+    r.items.push(ferry.turn.Item { at: at.clone(), offset, id: "", part: part.clone() })
+    r.prompts.push(prompt)
+}
+
+fn said(u: std.json.Cursor) -> str fails { std.json.Bad } {
+    match u.opt_field("content")? { .Some(c) => c.str_or("text", "[ferry: an image or file was not carried over]")?, .None => "" }
+}
+
+/// What a tool returned, as the model saw it when that was recorded.
+fn output(u: std.json.Cursor) -> str fails { std.json.Bad } {
+    if u.opt_field("rawOutput")? is .Some(o) {
+        if o.kind()? is .Object { if o.opt_str("output_for_prompt")? is .Some(t) { return t } }
+    }
+    let text: str = ""
+    if u.opt_field("content")? is .Some(list) {
+        let it = list
+        while it.next_elem()? is .Some(b) {
+            let part: str = match b.str_or("type", "")? {
+                "content" => said(b)?,
+                "diff" => "Changed ${b.str_or("path", "a file")?}",
+                _ => "",
+            }
+            if text.len > 0 && part.len > 0 { text.push("\n") }
+            text.push(part)
+        }
+    }
+    text
+}
+
+/// True while a running Grok has the session open.
+pub fn is_open(id: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let text = std.sys.Fs.read_text("${home()}/active_sessions.json") catch { _ => return false }
+    try {
+        let it = std.json.Cursor.new(std.bytes.of_str(text))
+        while it.next_elem()? is .Some(s) {
+            if s.str_or("session_id", "")? == id && ferry.alive(s.u64_or("pid", 0)?) { return true }
+        }
+        false
+    } catch { std.json.Bad => false }
+}
+
+/// True while Grok is working on a turn.
+pub fn is_busy(id: str, path: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    if !is_open(id) { return false }
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    let begun = ferry.tail.last_line_with(fd, size, "\"sessionUpdate\":\"user_message_chunk\"")? ?? return false
+    let rest = ferry.tail.slice(fd, begun, size - begun)?
+    let v = rest.view_of()
+    std.bytes.find(v, 0, v.len(), std.bytes.of_str("\"sessionUpdate\":\"turn_completed\"")) >= v.len()
+}
+
+/// The model new sessions start with. When it is empty Grok uses its own default.
+fn model() -> str needs { std.sys.Fs, std.sys.Env } {
+    let text = std.sys.Fs.read_text("${home()}/config.toml") catch { _ => return "" }
+    let inside = false
+    for raw in std.text.lines(text) {
+        let l = std.text.trim(raw)
+        if l.starts_with("[") { inside = l == "[models]"; continue }
+        if !inside || !l.starts_with("default") { continue }
+        let a = std.text.find(l, "\"") catch { NotFound => continue }
+        let b = std.text.find_from(l, "\"", a + 1) catch { NotFound => continue }
+        if std.text.trim(l[7..a]) == "=" { return l[a + 1..b].clone() }
+    }
+    ""
+}
+
+/// The records of one addition to a session.
+pub struct Pages {
+    updates: std.bytes.Bytes
+    chat: std.bytes.Bytes
+}
+
+/// Records for `items`, the first prompt among them numbered `prompt`. `note` goes last as a system
+/// reminder, which the model sees and the interface hides. Each chat record says how long
+/// `updates.jsonl` was before (`size`), so an addition that was cut short can be recognised.
+pub fn write(id: str, prompt: u64, size: u64, items: Vec<ferry.turn.Item>, note: str, now: str) -> Pages needs { std.sys.Random } fails { std.os.Errno } {
+    let o = Pages { updates: std.bytes.Bytes.new(), chat: std.bytes.Bytes.new() }
+    let next = prompt
+    let begun = false
+    for i in 0..items.len() {
+        let it = items[i]
+        let at = if it.at.len > 0 { it.at.clone() } else { now.clone() }
+        match it.part {
+            .User { text } => {
+                if begun { finish(mut o, id, at)? }
+                begun = true
+                show(mut o, id, at, "{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"type\":\"text\",\"text\":${ferry.turn.quoted(text)}},\"_meta\":{\"promptIndex\":$next}}")
+                tell(mut o, size, "\"type\":\"user\",\"content\":[{\"type\":\"text\",\"text\":${ferry.turn.quoted("<user_query>\n$text\n</user_query>")}}],\"prompt_index\":$next")
+                next += 1
+            }
+            .Agent { text } => {
+                show(mut o, id, at, "{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":${ferry.turn.quoted(text)}}}")
+                tell(mut o, size, "\"type\":\"assistant\",\"content\":${ferry.turn.quoted(text)}")
+            }
+            .Call { id: call, name, args } => {
+                let input = if ferry.claude.is_object(args) { args.clone() } else { "{\"input\":${ferry.turn.quoted(args)}}" }
+                show(mut o, id, at, "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"${ferry.turn.token(call, 64)}\",\"title\":${ferry.turn.quoted(name)},\"rawInput\":$input}")
+                tell(mut o, size, "\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"${ferry.turn.token(call, 64)}\",\"name\":\"${ferry.turn.token(name, 64)}\",\"arguments\":${ferry.turn.quoted(input)}}]")
+            }
+            .Result { id: call, text } => {
+                show(mut o, id, at, "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"${ferry.turn.token(call, 64)}\",\"status\":\"completed\",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":${ferry.turn.quoted(text)}}}]}")
+                tell(mut o, size, "\"type\":\"tool_result\",\"tool_call_id\":\"${ferry.turn.token(call, 64)}\",\"content\":${ferry.turn.quoted(text)}")
+            }
+        }
+    }
+    if begun { finish(mut o, id, now)? }
+    if note.len > 0 {
+        tell(mut o, size, "\"type\":\"user\",\"content\":[{\"type\":\"text\",\"text\":${ferry.turn.quoted("<system-reminder>\n$note\n</system-reminder>")}}],\"synthetic_reason\":\"system_reminder\"")
+    }
+    o
+}
+
+fn millis(at: str) -> i64 { match (try std.time.parse_rfc3339(at)) { .Ok(t) => t.ns / 1_000_000, .Err(_) => 0 } }
+
+fn show(mut o: Pages, id: str, at: str, update: str) {
+    let ms = millis(at)
+    o.updates.push_str("{\"timestamp\":${ms / 1_000},\"method\":\"session/update\",\"params\":{\"sessionId\":\"$id\",\"update\":$update,\"_meta\":{\"agentTimestampMs\":$ms}}}\n")
+}
+
+fn finish(mut o: Pages, id: str, at: str) needs { std.sys.Random } fails { std.os.Errno } {
+    let ms = millis(at)
+    o.updates.push_str("{\"timestamp\":${ms / 1_000},\"method\":\"_x.ai/session/update\",\"params\":{\"sessionId\":\"$id\",\"update\":{\"sessionUpdate\":\"turn_completed\",\"prompt_id\":\"${std.Uuid.v4()?.text()}\",\"stop_reason\":\"end_turn\"},\"_meta\":{\"agentTimestampMs\":$ms}}}\n")
+}
+
+fn tell(mut o: Pages, size: u64, fields: str) { o.chat.push_str("{$fields,\"ferry\":$size}\n") }
+
+/// Where a new session goes. `.None` when Ferry cannot know (see `folder_of`).
+pub fn path_for(cwd: str, id: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    match folder_of(cwd)? { .Some(dir) => .Some("$dir/$id/updates.jsonl"), .None => .None }
+}
+
+/// The index entry that puts a session on Grok's own list.
+pub fn summary(id: str, cwd: str, title: str, records: u64, now: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    "{\"info\":{\"id\":\"$id\",\"cwd\":${ferry.turn.quoted(cwd)}},\"session_summary\":${ferry.turn.quoted(title)},\"generated_title\":${ferry.turn.quoted(title)},\"created_at\":\"$now\",\"updated_at\":\"$now\",\"last_active_at\":\"$now\",\"num_messages\":$records,\"num_chat_messages\":$records,\"current_model_id\":${ferry.turn.quoted(model())},\"chat_format_version\":1}\n"
+}
+
+/// Puts a new session in place all at once: Grok would list one that is only partly there.
+pub fn store(path: str, updates: [u8], chat: [u8], summary: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir: str = std.path.parent(path) ?? "."
+    let folder: str = std.path.parent(dir) ?? "."
+    let draft = "$folder/.ferry-${std.path.file_name(dir) ?? "new"}"
+    std.sys.Fs.make_dir_all(draft)?
+    std.sys.Fs.write_atomic("$draft/updates.jsonl", updates)?
+    std.sys.Fs.write_atomic("$draft/chat_history.jsonl", chat)?
+    std.sys.Fs.write_atomic("$draft/summary.json", summary)?
+    std.sys.Fs.rename(draft, dir)?
+}
+
+/// The number the next prompt gets.
+pub fn next_prompt(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    let at = ferry.tail.last_line_with(fd, size, "\"promptIndex\":")?
+    let back = ferry.tail.last_line_with(fd, size, "\"sessionUpdate\":\"rewind_marker\"")?
+    let from: u64 = match back { .Some(b) => match at { .Some(a) => std.num.max(a, b), .None => b }, .None => at ?? return 0 }
+    let buf = ferry.tail.slice(fd, from, size - from)?
+    let v = buf.view_of()
+    let end = std.num.min(std.bytes.find_byte(v, 0, v.len(), '\n'), v.len())
+    try {
+        let u = std.json.Cursor.new(v[0..end]).field("params")?.field("update")?
+        if u.opt_u64("target_prompt_index")? is .Some(n) { return n }
+        match u.opt_field("_meta")? { .Some(m) => m.u64_or("promptIndex", 0)? + 1, .None => 0 }
+    } catch { std.json.Bad => 0 }
+}
+
+/// Adds to what the model sees. Records of an earlier try that never reached `updates.jsonl`, which is
+/// still `size` bytes long, are dropped first.
+pub fn add_chat(path: str, size: u64, more: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let chat = chat_of(path)
+    let old = std.sys.Fs.read(chat)?
+    let out = std.bytes.Bytes.with_capacity(old.len() + more.len())
+    let v = old.view_of()
+    let mark = std.bytes.of_str(",\"ferry\":$size}")
+    let at: u64 = 0
+    while at < v.len() {
+        let nl = std.bytes.find_byte(v, at, v.len(), '\n')
+        if nl >= v.len() { break }
+        let cut = nl - at >= mark.len() && std.bytes.find(v[nl - mark.len()..nl], 0, mark.len(), mark) == 0
+        if !cut { out.push_bytes(v[at..nl + 1]) }
+        at = nl + 1
+    }
+    out.push_bytes(more)
+    std.sys.Fs.write_atomic(chat, out.view_of())?
+}
+
+/// Moves the session up in Grok's own list, which goes by this time.
+pub fn touch(path: str, now: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = summary_of(path)
+    let text = std.sys.Fs.read_text(file) catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, _ => return }
+    for key in ["\"updated_at\"", "\"last_active_at\""] {
+        let k = std.text.find(text, key) catch { NotFound => continue }
+        let a = std.text.find_from(text, "\"", k + key.len) catch { NotFound => continue }
+        let b = std.text.find_from(text, "\"", a + 1) catch { NotFound => continue }
+        text = "${text[0..a + 1]}$now${text[b..text.len]}"
+    }
+    std.sys.Fs.write_atomic(file, std.bytes.of_str(text))?
+}

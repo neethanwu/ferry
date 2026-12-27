@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Replays switches between the real `claude` and `codex` programs.
+"""Replays switches between the real `claude`, `codex` and `grok` programs.
 
-Both run against a local stand-in for their model APIs and against empty home folders, so this needs
+They run against a local stand-in for their model APIs and against empty home folders, so this needs
 no account and never touches your own sessions. Every check looks at what the program actually sent
 to the model.
 
@@ -27,7 +27,7 @@ FERRY = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "build/ferry")
 
 
 def sse(events):
-    return b"".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n".encode() for e in events)
+    return b"".join(f"event: {e['type']}\ndata: {json.dumps({**e, 'sequence_number': i})}\n\n".encode() for i, e in enumerate(events))
 
 
 def anthropic(model, block):
@@ -48,7 +48,7 @@ def anthropic(model, block):
 
 
 def openai(model, item):
-    done = {"id": "resp_1", "object": "response", "status": "completed", "model": model, "output": [item],
+    done = {"id": "resp_1", "object": "response", "created_at": 0, "status": "completed", "model": model, "output": [item],
             "usage": {"input_tokens": 5, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 3,
                       "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": 8}}
     return sse([
@@ -99,7 +99,9 @@ class Api(http.server.BaseHTTPRequestHandler):
                 return self.send(stream, "text/event-stream")
             return self.send(json.dumps({**head, "content": [block], "stop_reason": stop}).encode())
         if path.endswith("/responses"):
-            item = ({"type": "function_call", "id": "fc_1", "call_id": "call_" + os.urandom(6).hex(), "name": "made_up_tool", "arguments": '{"q":1}'} if tool
+            # Codex names its tools differently from release to release, so it gets one that does not exist.
+            call = ("run_terminal_command", '{"command":"echo tool-says-hi","description":"greet"}') if "You are Grok" in json.dumps(items[:1]) else ("made_up_tool", '{"q":1}')
+            item = ({"type": "function_call", "id": "fc_1", "call_id": "call_" + os.urandom(6).hex(), "name": call[0], "arguments": call[1]} if tool
                     else {"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
                           "content": [{"type": "output_text", "text": text, "annotations": []}]})
             return self.send(openai(body.get("model"), item), "text/event-stream")
@@ -111,7 +113,7 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 
 class World:
-    """One folder, two empty agent homes and one stand-in API."""
+    """One folder, an empty home for each agent and one stand-in API."""
 
     def __init__(self, name):
         self.name = name
@@ -119,6 +121,7 @@ class World:
         self.work = f"{self.dir}/work folder.v1"
         os.makedirs(self.work)
         os.makedirs(f"{self.dir}/codex")
+        os.makedirs(f"{self.dir}/grok")
         self.api = Server(("127.0.0.1", 0), Api)
         self.api.seen = []
         threading.Thread(target=self.api.serve_forever, daemon=True).start()
@@ -126,10 +129,15 @@ class World:
         with open(f"{self.dir}/codex/config.toml", "w") as f:
             f.write(f'model = "gpt-5"\nmodel_provider = "stand-in"\n[model_providers.stand-in]\nname = "stand-in"\n'
                     f'base_url = "{url}/v1"\nwire_api = "responses"\n')
+        with open(f"{self.dir}/grok/config.toml", "w") as f:
+            f.write(f'[cli]\nauto_update = false\n[models]\ndefault = "stand-in"\n[model.stand-in]\nmodel = "stand-in"\n'
+                    f'base_url = "{url}/v1"\napi_key = "none"\napi_backend = "responses"\n')
         keep = {k: os.environ[k] for k in ("PATH", "TMPDIR", "LANG", "USER") if k in os.environ}
         self.env = {**keep, "HOME": self.dir, "CLAUDE_CONFIG_DIR": f"{self.dir}/claude", "CODEX_HOME": f"{self.dir}/codex",
-                    "FERRY_HOME": f"{self.dir}/ferry", "ANTHROPIC_BASE_URL": url, "ANTHROPIC_API_KEY": "none",
-                    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1"}
+                    "GROK_HOME": f"{self.dir}/grok", "FERRY_HOME": f"{self.dir}/ferry", "ANTHROPIC_BASE_URL": url, "ANTHROPIC_API_KEY": "none",
+                    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1", "GROK_TELEMETRY_ENABLED": "false", "DISABLE_TELEMETRY": "1", "DISABLE_ERROR_REPORTING": "1",
+                    # Grok looks up its own servers at start; nothing listens here, so it goes without.
+                    "HTTPS_PROXY": "http://127.0.0.1:9", "NO_PROXY": "127.0.0.1"}
         self.git("init", "-q")
         self.git("commit", "-q", "--allow-empty", "-m", "first commit")
 
@@ -151,20 +159,35 @@ class World:
         assert code == 0, f"codex failed: {out[-400:]} {err[-900:]}"
         return self.sent("input")
 
-    def sent(self, key):
+    def grok(self, prompt, resume=None):
+        code, out, err = self.sh("grok", "-p", prompt, "--output-format", "json", "--always-approve", *(["--resume", resume] if resume else []))
+        assert code == 0, f"grok failed: {out[-400:]} {err[-400:]}"
+        # It also asks for titles and summaries.
+        return self.sent("input", "You are Grok")
+
+    def talk(self, agent, prompt, resume=None):
+        return getattr(self, agent)(prompt, resume)
+
+    def sent(self, key, mark=""):
         """The conversation in the newest request that holds one."""
-        return next(json.dumps(b[key]) for b in reversed(self.api.seen) if len(b.get(key) or []) > 0 and "SAY-" in json.dumps(b[key]))
+        return next(t for t in (json.dumps(b.get(key) or []) for b in reversed(self.api.seen)) if "SAY-" in t and mark in t)
 
     def ferry(self, *args, ok=True):
         code, out, err = self.sh(FERRY, *args)
         assert (code == 0) == ok, f"ferry {args} exited {code}: {out} {err}"
-        found = re.search(r"Open it with: (?:codex resume|claude --resume) (\S+)", out)
+        found = re.search(r"Open it with: (?:codex resume|claude --resume|grok --resume) (\S+)", out)
         return (found.group(1) if found else None), out + err
 
     def logs(self, agent):
-        root = f"{self.dir}/{'claude/projects' if agent == 'claude' else 'codex/sessions'}"
+        root = f"{self.dir}/{ {'claude': 'claude/projects', 'codex': 'codex/sessions', 'grok': 'grok/sessions'}[agent]}"
+        files = [os.path.join(d, f) for d, _, fs in os.walk(root) for f in fs if f.endswith(".jsonl")]
         # Sub-agent logs live one level further down in Claude Code's folders.
-        return sorted(os.path.join(d, f) for d, _, fs in os.walk(root) for f in fs if f.endswith(".jsonl") and "subagents" not in d)
+        return sorted(f for f in files if (f.endswith("/updates.jsonl") if agent == "grok" else "/subagents/" not in f))
+
+
+def sid(path):
+    """The session id a log belongs to."""
+    return os.path.basename(os.path.dirname(path)) if path.endswith("/updates.jsonl") else path[:-6][-36:]
 
 
 def digest(path):
@@ -185,22 +208,21 @@ def in_order(text, *words):
 def round_trip(first, second):
     """first -> second -> first -> second, adding a turn at every stop."""
     w = World(f"{first} -> {second} -> {first}")
-    talk = {"claude": w.claude, "codex": w.codex}
-    talk[first]("SAY-one USE-TOOL")
+    w.talk(first, "SAY-one USE-TOOL")
     [original] = w.logs(first)
     before = digest(original)
 
     b, said = w.ferry(second, "--no-open")
     assert "first commit" not in said and "Git: on" in said, said
-    text = talk[second]("SAY-two", b)
+    text = w.talk(second, "SAY-two", b)
     once(text, "SAY-one", "SAY-two")
-    assert ("tool-says-hi" if first == "claude" else "made_up_tool") in text, "the tool call was lost"
+    assert ("made_up_tool" if first == "codex" else "tool-says-hi") in text, "the tool call was lost"
     assert "[ferry] The turns above" in text, "the note did not reach the model"
 
     w.git("commit", "-q", "--allow-empty", "-m", "commit made meanwhile")
     a, said = w.ferry(first, "--no-open")
     assert "commit made meanwhile" in said, said
-    text = talk[first]("SAY-three", a)
+    text = w.talk(first, "SAY-three", a)
     once(text, "SAY-one", "SAY-two", "SAY-three")
     in_order(text, "SAY-one", "SAY-two", "reply to SAY-two", "SAY-three")
     assert "commit made meanwhile" in text, "the Git note did not reach the model"
@@ -208,13 +230,13 @@ def round_trip(first, second):
 
     b2, _ = w.ferry(second, "--no-open")
     assert b2 == b, "the second switch opened another session"
-    text = talk[second]("SAY-four", b2)
+    text = w.talk(second, "SAY-four", b2)
     once(text, "SAY-one", "SAY-two", "SAY-three", "SAY-four")
     in_order(text, "SAY-two", "SAY-three", "reply to SAY-three", "SAY-four")
 
     a2, _ = w.ferry(first, "--no-open")
     assert a2 == a, "the return switch opened another session"
-    text = talk[first]("SAY-five", a2)
+    text = w.talk(first, "SAY-five", a2)
     once(text, "SAY-one", "SAY-two", "SAY-three", "SAY-four", "SAY-five")
     assert len(w.logs(first)) == 2 and len(w.logs(second)) == 1, "extra sessions were left behind"
 
@@ -280,26 +302,25 @@ def compact_codex(w, thread):
 def compacted(first, second):
     """A session compacted before the first switch, then adopted on the way back."""
     w = World(f"{first} compacted, then {second} and back")
-    talk = {"claude": w.claude, "codex": w.codex}
-    talk[first]("SAY-one")
+    w.talk(first, "SAY-one")
     [original] = w.logs(first)
-    sid = os.path.basename(original)[:-6][-36:]
-    talk[first]("SAY-two", sid)
+    old = sid(original)
+    w.talk(first, "SAY-two", old)
     if first == "claude":
-        code, out, err = w.sh("claude", "-p", "--resume", sid, "/compact")
+        code, out, err = w.sh("claude", "-p", "--resume", old, "/compact")
         assert code == 0, out + err
     else:
-        compact_codex(w, sid)
+        compact_codex(w, old)
     marker = "compact_boundary" if first == "claude" else '"type":"compacted"'
     assert marker in open(original).read(), "the session was not compacted"
-    talk[first]("SAY-three", sid)
+    w.talk(first, "SAY-three", old)
     before = digest(original)
     b, _ = w.ferry(second, "--no-open")
-    text = talk[second]("SAY-four", b)
+    text = w.talk(second, "SAY-four", b)
     once(text, "SAY-three", "SAY-four")
     assert "SAY-two" in text, "the compacted part left no trace"
     a, _ = w.ferry(first, "--no-open")
-    text = talk[first]("SAY-five", a)
+    text = w.talk(first, "SAY-five", a)
     once(text, "SAY-three", "SAY-four", "SAY-five")
     in_order(text, "SAY-three", "SAY-four", "reply to SAY-four", "SAY-five")
     assert digest(original) == before, "the original session was changed"
@@ -431,7 +452,7 @@ class Serving:
         while time.time() < end:
             found = [p for p in self.w.logs(agent) if word in open(p).read()]
             if len(found) == count:
-                return max(found, key=os.path.getmtime)[:-6][-36:]
+                return sid(max(found, key=os.path.getmtime))
             time.sleep(0.2)
         self.p.kill()
         raise AssertionError(f"{word} did not reach {agent}: {self.p.stdout.read()}")
@@ -447,21 +468,20 @@ class Serving:
 def serving(first, second):
     """With `ferry serve` running, both agents have every turn without being asked."""
     w = World(f"serve, {first} first")
-    talk = {"claude": w.claude, "codex": w.codex}
-    with Serving(w, "--scripts") as s:
-        talk[first]("SAY-one USE-TOOL")
+    with Serving(w, "--scripts", first, second) as s:
+        w.talk(first, "SAY-one USE-TOOL")
         [original] = w.logs(first)
         before = digest(original)
         b = s.until(second, "SAY-one")
-        text = talk[second]("SAY-two", b)
+        text = w.talk(second, "SAY-two", b)
         once(text, "SAY-one", "SAY-two")
         assert "kept in line" in text, "the note did not reach the model"
         a = s.until(first, "SAY-two")
         s.p.kill()
-        talk[first]("SAY-three", a)
-    with Serving(w, "--scripts") as s:
+        w.talk(first, "SAY-three", a)
+    with Serving(w, "--scripts", first, second) as s:
         s.until(second, "SAY-three")
-        text = talk[second]("SAY-four", b)
+        text = w.talk(second, "SAY-four", b)
         once(text, "SAY-one", "SAY-two", "SAY-three", "SAY-four")
         in_order(text, "SAY-two", "SAY-three", "reply to SAY-three", "SAY-four")
         s.until(first, "SAY-four")
@@ -473,7 +493,7 @@ def serving(first, second):
         w.git("commit", "-q", "--allow-empty", "-m", "commit made meanwhile")
         a2, said = w.ferry(first, "--no-open")
         assert a2 == a and "commit made meanwhile" in said, said
-        text = talk[first]("SAY-five", a)
+        text = w.talk(first, "SAY-five", a)
         once(text, "SAY-one", "SAY-two", "SAY-three", "SAY-four", "SAY-five")
         assert "commit made meanwhile" in text, "the Git note did not reach the model"
         s.until(second, "SAY-five")
@@ -486,16 +506,16 @@ def serving_politely():
     """The server leaves scripts alone, waits for open sessions, and is not mistaken for the user."""
     w = World("serve leaves scripts and open sessions alone")
     w.claude("SAY-script")
-    with Serving(w) as s:
+    with Serving(w, "claude", "codex") as s:
         time.sleep(6)
         assert not w.logs("codex"), "a script's session was carried"
-    with Serving(w, "--scripts") as s:
+    with Serving(w, "--scripts", "claude", "codex") as s:
         b = s.until("codex", "SAY-script")
-        sid = os.path.basename(w.logs("claude")[0])[:-6]
+        a = sid(w.logs("claude")[0])
         os.makedirs(f"{w.dir}/codex/thread-writer-locks", exist_ok=True)
         with open(f"{w.dir}/codex/thread-writer-locks/{b}.lock", "w") as f:
             fcntl.flock(f, fcntl.LOCK_EX)
-            w.claude("SAY-two", sid)
+            w.claude("SAY-two", a)
             before = digest(w.logs("codex")[0])
             time.sleep(6)
             assert digest(w.logs("codex")[0]) == before, "an open session was written to"
@@ -510,10 +530,66 @@ def serving_politely():
     return w.name
 
 
+def all_three():
+    """One conversation through three agents, each seeing every turn once and none getting a spare session."""
+    w = World("three agents, by hand")
+    w.claude("SAY-one USE-TOOL")
+    [original] = w.logs("claude")
+    before = digest(original)
+    b, _ = w.ferry("codex", "--no-open")
+    w.codex("SAY-two", b)
+    # The conversation is in two agents now, and the list holds it once: without a terminal it is taken.
+    code, out = picked(w, b"", "grok", "--no-open")
+    assert code == 0 and "enter continue" not in out, out
+    c = re.search(r"grok --resume (\S+)", out).group(1)
+    text = w.grok("SAY-three", c)
+    once(text, "SAY-one", "SAY-two", "SAY-three")
+    in_order(text, "SAY-one", "SAY-two", "reply to SAY-two", "SAY-three")
+    a, said = w.ferry("claude", "--no-open")
+    assert "Added 2 turns from Grok Build to a copy" in said, said
+    text = w.claude("SAY-four", a)
+    once(text, "SAY-one", "SAY-two", "SAY-three", "SAY-four")
+    in_order(text, "SAY-two", "SAY-three", "reply to SAY-three", "SAY-four")
+    b2, said = w.ferry("codex", "--no-open")
+    assert b2 == b and "Added 2 turns from Claude Code to the" in said, said
+    text = w.codex("SAY-five", b)
+    once(text, "SAY-one", "SAY-two", "SAY-three", "SAY-four", "SAY-five")
+    c2, said = w.ferry("grok", "--no-open")
+    assert c2 == c and "Added 2 turns from Codex to the" in said, said
+    text = w.grok("SAY-six", c)
+    once(text, *(f"SAY-{n}" for n in ("one", "two", "three", "four", "five", "six")))
+    in_order(text, "SAY-three", "SAY-four", "SAY-five", "SAY-six")
+    assert digest(original) == before, "the original session was changed"
+    assert [len(w.logs(x)) for x in ("claude", "codex", "grok")] == [2, 1, 1], "extra sessions were left behind"
+    return w.name
+
+
+def serving_three():
+    """With three agents kept in line, a turn said in any of them reaches the other two, once."""
+    w = World("serve, three agents")
+    with Serving(w, "--scripts") as s:
+        w.claude("SAY-one")
+        ids = {"codex": s.until("codex", "SAY-one"), "grok": s.until("grok", "SAY-one")}
+        words = ["SAY-one"]
+        for agent, word in (("grok", "SAY-two"), ("codex", "SAY-three"), ("claude", "SAY-four"), ("grok", "SAY-five")):
+            words.append(word)
+            text = w.talk(agent, word, ids[agent])
+            once(text, *words)
+            in_order(text, *words)
+            for other in ("claude", "codex", "grok"):
+                if other != agent:
+                    ids[other] = s.until(other, word)
+        size = [(p, os.path.getsize(p)) for x in ids for p in w.logs(x)]
+        time.sleep(7)
+        assert size == [(p, os.path.getsize(p)) for x in ids for p in w.logs(x)], "the server chases its own writes"
+    assert [len(w.logs(x)) for x in ("claude", "codex", "grok")] == [2, 1, 1], "extra sessions were left behind"
+    return w.name
+
+
 def nothing_there():
     w = World("empty folder and empty session")
     _, said = w.ferry("codex", "--no-open", ok=False)
-    assert "no Claude Code session" in said, said
+    assert "no Claude Code or Grok Build session" in said, said
     w.claude("SAY-one")
     [real] = w.logs("claude")
     with open(os.path.join(os.path.dirname(real), "00000000-0000-4000-8000-000000000000.jsonl"), "w") as f:
@@ -521,14 +597,15 @@ def nothing_there():
     b, _ = w.ferry("codex", "--no-open")
     once(w.codex("SAY-two", b), "SAY-one")
     _, said = w.ferry("claude", "--no-open", "--session", "nope", ok=False)
-    assert "no Codex session nope" in said, said
+    assert "no Codex or Grok Build session nope" in said, said
     return w.name
 
 
 def main():
-    cases = [lambda: round_trip("claude", "codex"), lambda: round_trip("codex", "claude"), both_moved,
+    cases = [lambda: round_trip("claude", "codex"), lambda: round_trip("codex", "claude"), lambda: round_trip("claude", "grok"),
+             lambda: round_trip("grok", "codex"), all_three, serving_three, both_moved,
              lambda: compacted("claude", "codex"), lambda: compacted("codex", "claude"), still_open, nothing_there, killed_halfway, choosing,
-             lambda: serving("claude", "codex"), lambda: serving("codex", "claude"), serving_politely]
+             lambda: serving("claude", "codex"), lambda: serving("codex", "claude"), lambda: serving("grok", "claude"), serving_politely]
     failed = 0
     with ThreadPoolExecutor(6) as pool:
         for job in [pool.submit(c) for c in cases]:

@@ -148,6 +148,34 @@ pub fn fit(items: Vec<Item>, budget: u64) -> u64 {
     0
 }
 
+/// `ns` as RFC 3339 in whole milliseconds, the precision the agents write.
+pub fn stamp(ns: i64) -> str {
+    let ms = ns / 1_000_000 % 1_000
+    let whole = std.time.format_rfc3339(std.time.Timestamp { ns: ns - ns % 1_000_000_000 })
+    let pad = if ms < 10 { "00" } else if ms < 100 { "0" } else { "" }
+    "${whole[0..19]}.$pad${ms}Z"
+}
+
+/// Items compared when the beginnings of two sessions differ.
+const TAIL: u64 = 6
+
+/// Where in `b` the conversation of `a` ends, when `b` holds all of `a`: at its beginning, or, when
+/// the oldest part was left out of one of them, at the only place where the end of `a` is found.
+pub fn place(a: Vec<Item>, b: Vec<Item>) -> Option<u64> {
+    if a.len() == 0 { return .None }
+    if common(a, b) == a.len() { return .Some(a.len()) }
+    let n = std.num.min(TAIL, a.len())
+    let found: Option<u64> = .None
+    for end in n..b.len() + 1 {
+        let same = true
+        for i in 0..n { if !alike(a[a.len() - 1 - i].part, b[end - 1 - i].part) { same = false; break } }
+        if !same { continue }
+        if found is .Some(_) { return .None }
+        found = .Some(end)
+    }
+    found
+}
+
 /// `s` as a JSON string literal.
 pub fn quoted(s: str) -> str {
     let b = std.bytes.Bytes.new()

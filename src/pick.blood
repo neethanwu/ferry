@@ -14,6 +14,8 @@ pub enum Msg { Never }
 pub struct State {
     to: ferry.Agent
     rows: Vec<ferry.list.Row>
+    /// The rows come from more than one agent, so each one says which.
+    mixed: bool
     now: i64
     search: tui.TextInputState
     /// Rows that match the search, by index.
@@ -25,7 +27,9 @@ pub struct State {
 }
 
 pub fn state(to: ferry.Agent, rows: Vec<ferry.list.Row>, now: i64) -> State {
-    let s = State { to, rows: rows.clone(), now, search: tui.TextInputState.single_line(), hits: Vec.new(), at: 0, top: 0, chosen: .None }
+    let mixed = false
+    for r in rows { if r.from != rows[0].from { mixed = true } }
+    let s = State { to, rows: rows.clone(), mixed, now, search: tui.TextInputState.single_line(), hits: Vec.new(), at: 0, top: 0, chosen: .None }
     filter(mut s)
     s
 }
@@ -36,7 +40,7 @@ fn filter(mut s: State) {
     s.hits = Vec.new()
     for i in 0..s.rows.len() {
         let r = s.rows[i]
-        if q.len == 0 || matches(q, "${r.title} ${r.user} ${r.agent}") { s.hits.push(i) }
+        if q.len == 0 || matches(q, "${r.title} ${r.user} ${r.agent} ${ferry.title(r.from)}") { s.hits.push(i) }
     }
     s.at = 0
     s.top = 0
@@ -127,6 +131,7 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) {
                 let here = i == s.at
                 v.row(tui.Box { width: .Fill, gap: 2, background: if here { t.selected } else { tui.Color {} }, padding: tui.Insets { right: 1 } }) { mut v =>
                     v.text(if here { "▌ ${r.title}" } else { "  ${r.title}" }, .{ width: .Fill, bold: here, foreground: if here { t.title.foreground } else { t.text.foreground } })
+                    if s.mixed { v.text(ferry.title(r.from), .{ foreground: t.quiet.foreground }) }
                     v.text(ferry.list.age(r.session.modified, s.now), .{ foreground: t.quiet.foreground })
                 }
             }

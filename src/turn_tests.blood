@@ -82,3 +82,21 @@ test "turns present on both sides are recognised" {
     assert common(a, [at(0, .User { text: "other" })]) == 0
     assert common(a, Vec.new()) == 0
 }
+
+fn talk(words: Vec<str>) -> Vec<Item> {
+    let out: Vec<Item> = Vec.new()
+    for w in words { out.push(Item { at: "", offset: 0, id: "", part: .User { text: w.clone() } }) }
+    out
+}
+
+test "a conversation is found in one that holds all of it" {
+    let all = talk(["a", "b", "c", "d", "e", "f", "g", "h", "i"])
+    assert place(talk(["a", "b"]), all) == .Some(2)
+    // The oldest part was left out.
+    assert place(talk(["c", "d", "e", "f", "g", "h"]), all) == .Some(8)
+    assert place(talk(["a", "x"]), all) is .None
+    assert place(all, talk(["a", "b"])) is .None
+    // Found twice: no telling which.
+    assert place(talk(["b"]), talk(["a", "b", "b"])) is .None
+    assert place(talk(["a"]), talk(["a", "a", "a"])) == .Some(1)
+}

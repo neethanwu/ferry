@@ -5,25 +5,41 @@ const VERSION: str = "0.1.0"
 const USAGE: str = "ferry - continue one coding-agent conversation in another agent
 
 usage:
-  ferry codex  [options] [-- ARGS]   carry this folder's Claude Code conversation to Codex and open it
-  ferry claude [options] [-- ARGS]   carry this folder's Codex conversation to Claude Code and open it
-  ferry serve [--scripts]            keep every folder's conversations in line in the background
+  ferry claude [options] [-- ARGS]   continue this folder's conversation in Claude Code
+  ferry codex  [options] [-- ARGS]   ... in Codex
+  ferry grok   [options] [-- ARGS]   ... in Grok Build
+  ferry serve [--scripts] [AGENT...] keep every folder's conversations in line in the background,
+                                     between the agents named or else all that are installed
   ferry status                       list this folder's conversations and where they are
 
 options:
   --session ID   carry this session instead of choosing from a list
   --no-open      prepare the session and print the command to open it
-  --scripts      also carry sessions started by claude -p and codex exec
+  --scripts      also carry sessions started by claude -p, codex exec and grok -p
   --help, --version
 
 ARGS after -- are passed to the agent.
 "
 
-@derive(Copy)
-pub enum Agent { Claude, Codex }
+@derive(Copy, Eq, std.Json)
+pub enum Agent { Claude, Codex, Grok }
 
-pub fn title(a: Agent) -> str { match a { .Claude => "Claude Code", .Codex => "Codex" } }
-pub fn other(a: Agent) -> Agent { match a { .Claude => .Codex, .Codex => .Claude } }
+pub fn agents() -> Vec<Agent> { [.Claude, .Codex, .Grok] }
+pub fn title(a: Agent) -> str { match a { .Claude => "Claude Code", .Codex => "Codex", .Grok => "Grok Build" } }
+
+/// What the user types to name an agent, which is also the name of its program.
+pub fn verb(a: Agent) -> str { match a { .Claude => "claude", .Codex => "codex", .Grok => "grok" } }
+
+fn named(s: str) -> Option<Agent> {
+    for a in agents() { if verb(a) == s { return .Some(a) } }
+    .None
+}
+
+pub fn others(a: Agent) -> Vec<Agent> {
+    let out: Vec<Agent> = Vec.new()
+    for b in agents() { if b != a { out.push(b) } }
+    out
+}
 
 /// A reason to stop that the user can act on.
 @derive(Eq, Show)
@@ -60,17 +76,34 @@ fn options(a: Vec<str>) -> Options fails { Stop } {
 
 /// The session to carry: the one asked for, the only one, or the one the user picks. Without a
 /// terminal to ask in, the newest. `.None` when the user cancelled.
-fn choose(to: Agent, cwd: str, pick: str) -> Option<Session>
+fn choose(to: Agent, cwd: str, pick: str) -> Option<Source>
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } fails { std.sys.IoError, std.Malformed, std.json.Bad, Stop } {
-    let from = other(to)
     if pick.len > 0 {
-        for s in ferry.list.sessions(from, cwd, 10_000)? { if s.id == pick { return .Some(s.clone()) } }
-        fail Stop { why: "no ${title(from)} session $pick in $cwd", on: "" }
+        for a in others(to) {
+            for s in ferry.list.sessions(a, cwd, 10_000)? { if s.id == pick { return .Some(Source { from: a, session: s.clone() }) } }
+        }
+        fail Stop { why: "no ${either(others(to))} session $pick in $cwd", on: "" }
     }
     let rows = ferry.list.rows(to, cwd)?
-    if rows.len() == 0 { fail Stop { why: "no ${title(from)} session with a conversation in $cwd", on: "" } }
-    if rows.len() == 1 || !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { return .Some(rows[0].session.clone()) }
-    match ferry.pick.run(to, rows)? { .Some(i) => .Some(rows[i].session.clone()), .None => .None }
+    if rows.len() == 0 { fail Stop { why: "no ${either(others(to))} session with a conversation in $cwd", on: "" } }
+    if rows.len() == 1 || !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { return .Some(source(rows[0])) }
+    match ferry.pick.run(to, rows)? { .Some(i) => .Some(source(rows[i])), .None => .None }
+}
+
+struct Source { from: Agent, session: Session }
+
+fn source(r: ferry.list.Row) -> Source { Source { from: r.from, session: r.session.clone() } }
+
+fn either(list: Vec<Agent>) -> str { joined(list, "or") }
+
+/// "A", "A and B" or "A, B and C".
+fn joined(list: Vec<Agent>, word: str) -> str {
+    let out: str = ""
+    for i in 0..list.len() {
+        if i > 0 { out.push(if i + 1 == list.len() { " $word " } else { ", " }) }
+        out.push(title(list[i]))
+    }
+    out
 }
 
 /// Sessions of each agent that `ferry status` lists.
@@ -78,29 +111,32 @@ const LISTED: u64 = 5
 
 fn status(cwd: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let ledger = ferry.link.load()?
-    for a in [Agent.Claude, Agent.Codex] {
+    let some = false
+    for a in agents() {
         let names = ferry.list.titles(a)
-        std.sys.Stdio.write_out("${title(a)}\n")?
         let n: u64 = 0
         for s in ferry.list.sessions(a, cwd, LISTED * 4)? {
             if n == LISTED { break }
             let items = ferry.carry.read(a, s.path, 0, "")?.items
             if items.len() == 0 { continue }
+            if n == 0 { std.sys.Stdio.write_out("${title(a)}\n")? }
             n += 1
+            some = true
             std.sys.Stdio.write_out("  ${ferry.turn.shorten_line(ferry.list.title(a, s, items, names)?, 70)}\n")?
             let line = "    ${s.id}  ${ferry.list.age(s.modified, std.time.wall_ns())}, ${ferry.carry.turns(items)}"
-            if ferry.carry.known(ledger, a, s.id) is .Some(k) {
-                let mine = ferry.carry.side(ledger.links[k], a)
+            let have: Vec<Agent> = Vec.new()
+            for b in others(a) {
+                let k = ferry.carry.known(ledger, s.id, b) ?? continue
+                let mine = ferry.carry.side(ledger.links[k], s.id)
                 let new = ferry.carry.read(a, s.path, mine.offset, mine.tip)?.items
-                let there = title(other(a))
-                line.push(if new.len() > 0 { ", ${ferry.carry.count(new)} not in $there yet" }
-                    else if ferry.carry.moved_on(ledger, k, a) { ", continued in a newer copy" }
-                    else { ", all in $there" })
+                if new.len() == 0 { have.push(b) } else { line.push(", ${ferry.carry.count(new)} not in ${title(b)} yet") }
             }
+            if ferry.carry.moved_on(ledger, s.id) { line.push(", continued in a newer copy") }
+            else if have.len() > 0 { line.push(", all in ${joined(have, "and")}") }
             std.sys.Stdio.write_out("$line\n")?
         }
-        if n == 0 { std.sys.Stdio.write_out("  no conversations in this folder\n")? }
     }
+    if !some { std.sys.Stdio.write_out("No conversations in this folder.\n")? }
 }
 
 /// The program `name` on `PATH`.
@@ -117,11 +153,18 @@ fn find_program(name: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Stop
 
 fn serve(a: Vec<str>) -> u8
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, Stop } {
-    let scripts = a.len() == 2 && a[1] == "--scripts"
-    if a.len() > 1 && !scripts { fail Stop { why: "unknown option ${a[1]}; see ferry --help", on: "" } }
+    let scripts = false
+    let list: Vec<Agent> = Vec.new()
+    for i in 1..a.len() {
+        if a[i] == "--scripts" { scripts = true; continue }
+        let b = named(a[i]) ?? fail Stop { why: "unknown option ${a[i]}; see ferry --help", on: "" }
+        if !list.contains(b) { list.push(b) }
+    }
+    if list.len() == 0 { for b in agents() { try { find_program(verb(b))?; list.push(b) } catch { Stop { .. } => {} } } }
+    if list.len() < 2 { fail Stop { why: "keeping conversations in line takes two agents; found ${if list.len() == 1 { "only ${title(list[0])}" } else { "none" }}", on: "" } }
     std.sys.Fs.make_dir_all(ferry.link.dir())?
-    std.sys.Stdio.write_out("Keeping Claude Code and Codex in line. Press Ctrl-C to stop.\n")?
-    std.sys.Fs.with_lock("${ferry.link.dir()}/serve.lock", .ExclusiveNonBlocking, || ferry.serve.serve(scripts)) catch {
+    std.sys.Stdio.write_out("Keeping ${joined(list, "and")} in line. Press Ctrl-C to stop.\n")?
+    std.sys.Fs.with_lock("${ferry.link.dir()}/serve.lock", .ExclusiveNonBlocking, || ferry.serve.serve(list, scripts)) catch {
         e => if e.kind is .WouldBlock { fail Stop { why: "ferry serve is already running", on: "" } } else { fail e }
     }
     0
@@ -136,16 +179,16 @@ fn run(a: Vec<str>) -> u8
     let cwd = std.sys.Fs.resolve(".")?
     if verb == "status" { status(cwd)?; return 0 }
     if verb == "serve" { return serve(a)? }
-    let to: Agent = if verb == "codex" { .Codex } else if verb == "claude" { .Claude } else { fail Stop { why: "unknown command $verb; see ferry --help", on: "" } }
+    let to = named(verb) ?? fail Stop { why: "unknown command $verb; see ferry --help", on: "" }
     let o = options(a)?
     let program = if o.open { find_program(verb)? } else { "" }
     std.sys.Fs.make_dir_all(ferry.link.dir())?
     let source = choose(to, cwd, o.session)? ?? return 130
     // One switch at a time: two would both read the ledger before either wrote it.
-    let done = std.sys.Fs.with_lock("${ferry.link.dir()}/lock", .Exclusive, || ferry.carry.carry(other(to), cwd, source, true)?)?
+    let done = std.sys.Fs.with_lock("${ferry.link.dir()}/lock", .Exclusive, || ferry.carry.carry(source.from, to, cwd, source.session, true)?)?
     std.sys.Stdio.write_out("${done.said}\n")?
     if done.note.len > 0 { std.sys.Stdio.write_out("${done.note}\n")? }
-    let argv: Vec<str> = if to is .Codex { ["codex", "resume", done.id] } else { ["claude", "--resume", done.id] }
+    let argv: Vec<str> = if to is .Codex { ["codex", "resume", done.id] } else { [verb, "--resume", done.id] }
     for r in o.rest { argv.push(r.clone()) }
     if !o.open {
         std.sys.Stdio.write_out("Open it with: ${std.text.join(argv, " ")}\n")?

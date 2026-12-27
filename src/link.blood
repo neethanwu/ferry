@@ -1,9 +1,10 @@
-/// The ledger: which session in one agent continues which session in the other, and how far each
+/// The ledger: which session in one agent continues which session in another, and how far each
 /// side has been carried. It holds ids and offsets, never conversation text.
 namespace ferry.link
 
 @derive(std.Json)
 pub struct Side {
+    agent: ferry.Agent
     id: str
     path: str
     /// Bytes of the file already carried to the other side.
@@ -14,13 +15,15 @@ pub struct Side {
     ours: bool
     /// Ferry was the last to write to it.
     fed: bool
+    /// The session this one is a copy of, or empty.
+    was: str
 }
 
 @derive(std.Json)
 pub struct Link {
     cwd: str
-    claude: Side
-    codex: Side
+    a: Side
+    b: Side
     /// Commit checked out at the last switch.
     head: str
     /// The user made the last carry; false when `ferry serve` did it in the background.
@@ -31,7 +34,7 @@ pub struct Link {
 pub struct Ledger {
     version: u64
     /// Oldest first. A conversation that moves to a new pair of sessions gets a new link and keeps
-    /// the old one, and the newest link naming a session counts.
+    /// the old one. Of the links between a session and an agent, the newest counts.
     links: Vec<Link>
 }
 

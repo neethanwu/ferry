@@ -74,3 +74,15 @@ test "the row under the cursor stays in view in a small window" {
     assert std.text.contains(screen(mut s, 40, 12), "Talk 20.")
     assert std.text.contains(screen(mut s, 30, 10), "Talk 20.")
 }
+
+test "rows say which agent they are from when that differs" {
+    let s = sample()
+    assert !std.text.contains(screen(mut s, 80, 12), "Grok Build")
+    let other = row("Try the new model", 1, 1, false, 30)
+    other.from = .Grok
+    let t = state(.Codex, [other, row("Slow build", 1, 0, true, 60)], 10_000_000_000_000_000)
+    let shown = screen(mut t, 80, 12)
+    assert std.text.contains(shown, "Grok Build")
+    typing(mut t, "claude")
+    assert t.hits.len() == 1
+}

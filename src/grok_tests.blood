@@ -1,0 +1,71 @@
+namespace ferry.grok
+
+fn update(body: str) -> str { "{\"timestamp\":1798361094,\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":$body}}\n" }
+fn asked(text: str, n: u64) -> str { update("{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"$text\"},\"_meta\":{\"promptIndex\":$n}}") }
+fn replied(text: str) -> str { update("{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"$text\"}}") }
+fn back_to(n: u64) -> str { update("{\"sessionUpdate\":\"rewind_marker\",\"target_prompt_index\":$n}") }
+
+fn said_in(r: ferry.turn.Read) -> str {
+    let out: str = ""
+    for it in r.items {
+        out.push(match it.part { .User { text } => "u:$text ", .Agent { text } => "a:$text ", .Call { name, args, .. } => "c:$name$args ", .Result { text, .. } => "r:$text " })
+    }
+    out
+}
+
+fn parsed(log: str, from: u64) -> ferry.turn.Read fails { std.sys.IoError } {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/s.jsonl", std.bytes.of_str(log))?
+        read("/s.jsonl", from)?
+    }
+}
+
+test "folder names match Grok's" {
+    assert encoded("/a b/c~d_(e)-.é") == "%2Fa%20b%2Fc~d_%28e%29-.%C3%A9"
+}
+
+test "a rewind takes back the prompts from its target on" {
+    let log = "${asked("one", 0)}${replied("1")}${asked("two", 1)}${replied("2")}${asked("three", 2)}${back_to(1)}${asked("four", 1)}${replied("4")}"
+    assert said_in(parsed(log, 0)?) == "u:one a:1 u:four a:4 "
+}
+
+test "a rewind counts as one only when it reaches turns read before" {
+    let old = "${asked("one", 0)}${replied("1")}"
+    let kept = parsed("$old${asked("two", 1)}${back_to(1)}${asked("three", 1)}", old.len)?
+    assert said_in(kept) == "u:three "
+    assert !kept.rewound
+    assert parsed("$old${back_to(0)}${asked("two", 0)}", old.len)?.rewound
+}
+
+test "tool calls keep their name, arguments and what the model saw" {
+    let call = update("{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"c1\",\"title\":\"Run\",\"rawInput\":{\"command\":\"ls\"},\"_meta\":{\"x.ai/tool\":{\"name\":\"run_terminal_command\"}}}")
+    let more = update("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"c1\",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"list files\"}}]}")
+    let done = update("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"c1\",\"status\":\"completed\",\"rawOutput\":{\"output_for_prompt\":\"exit: 0\"}}")
+    assert said_in(parsed("${asked("go", 0)}$call$more$done${replied("ok")}", 0)?) == "u:go c:run_terminal_command{\"command\":\"ls\"} r:exit: 0 a:ok "
+}
+
+test "what Ferry writes reads back the same" {
+    let items: Vec<ferry.turn.Item> = [
+        ferry.turn.Item { at: "2026-01-02T03:04:05.006Z", offset: 0, id: "", part: .User { text: "a \"b\"\n<c>" } },
+        ferry.turn.Item { at: "2026-01-02T03:04:05.006Z", offset: 0, id: "", part: .Call { id: "t1", name: "Bash", args: "{\"x\":1}" } },
+        ferry.turn.Item { at: "2026-01-02T03:04:05.006Z", offset: 0, id: "", part: .Result { id: "t1", text: "out" } },
+        ferry.turn.Item { at: "2026-01-02T03:04:05.006Z", offset: 0, id: "", part: .Agent { text: "done" } },
+    ]
+    let pages = provide { std.sys.Random.Live } { write("s", 3, 0, items, "note", "2026-01-02T03:04:05.006Z")? }
+    let r = parsed(pages.updates.to_str()?, 0)?
+    assert ferry.turn.common(items, r.items) == 4
+    assert r.items.len() == 4
+    assert r.items[0].at == "2026-01-02T03:04:05.006Z"
+}
+
+test "an addition cut short is dropped before the next try" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/s")?
+        std.sys.Fs.write("/s/updates.jsonl", std.bytes.of_str("${asked("one", 0)}${replied("1")}"))?
+        std.sys.Fs.write("/s/chat_history.jsonl", std.bytes.of_str("{\"type\":\"system\"}\n"))?
+        assert next_prompt("/s/updates.jsonl")? == 1
+        for _ in 0..2 { add_chat("/s/updates.jsonl", 40, std.bytes.of_str("{\"n\":1,\"ferry\":40}\n"))? }
+        add_chat("/s/updates.jsonl", 90, std.bytes.of_str("{\"n\":2,\"ferry\":90}\n"))?
+        assert std.sys.Fs.read_text("/s/chat_history.jsonl")? == "{\"type\":\"system\"}\n{\"n\":1,\"ferry\":40}\n{\"n\":2,\"ferry\":90}\n"
+    }
+}

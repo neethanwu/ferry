@@ -419,7 +419,7 @@ fn agent(uuid: str, block: str, stop: str) -> str {
 /// The model name written on carried messages.
 const MODEL: str = "ferry"
 
-fn is_object(args: str) -> bool {
+pub fn is_object(args: str) -> bool {
     try {
         let c = std.json.Cursor.new(std.bytes.of_str(args))
         let ok = c.kind()? is .Object
