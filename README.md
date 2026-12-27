@@ -39,7 +39,7 @@ $ ferry claude
 Added 3 turns from Codex to the Claude Code session.
 ```
 
-ferry is early software. It is tested with Claude Code 2.1.358, Codex 0.177.3, Grok Build 1.0.70 and
+ferry is early software. It is tested with Claude Code 2.1.358, Codex 0.180.0, Grok Build 1.0.116 and
 Antigravity CLI 1.6.4 on macOS. All four store sessions in private formats that can change in any release.
 
 ## Install
