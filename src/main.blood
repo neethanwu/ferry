@@ -5,12 +5,15 @@ const VERSION: str = "0.1.0"
 const USAGE: str = "ferry - continue one coding-agent conversation in another agent
 
 usage:
+  ferry                              choose a conversation of this folder, and the agent to go on in
   ferry claude [options] [-- ARGS]   continue this folder's conversation in Claude Code
   ferry codex  [options] [-- ARGS]   ... in Codex
   ferry grok   [options] [-- ARGS]   ... in Grok Build
   ferry agy    [options] [-- ARGS]   ... in Antigravity CLI
-  ferry serve [--scripts] [AGENT...] keep every folder's conversations in line in the background,
-                                     between the agents named or else all that are installed
+  ferry on [--scripts] [AGENT...]    keep every folder's conversations in line in the background, also
+                                     after a restart, between the agents named or else all installed
+  ferry off                          stop that
+  ferry serve [--scripts] [AGENT...] the same as on, but in this terminal and until Ctrl-C
   ferry status                       list this folder's conversations and where they are
 
 options:
@@ -85,10 +88,10 @@ fn choose(to: Agent, cwd: str, pick: str) -> Option<Source>
         }
         fail Stop { why: "no ${either(others(to))} session $pick in $cwd", on: "" }
     }
-    let rows = ferry.list.rows(to, cwd)?
+    let rows = ferry.list.rows(.Some(to), cwd)?
     if rows.len() == 0 { fail Stop { why: "no ${either(others(to))} session with a conversation in $cwd", on: "" } }
     if rows.len() == 1 || !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { return .Some(source(rows[0])) }
-    match ferry.pick.run(to, rows)? { .Some(i) => .Some(source(rows[i])), .None => .None }
+    match ferry.pick.run(.Some(to), rows, 0)? { .Some(i) => .Some(source(rows[i])), .None => .None }
 }
 
 struct Source { from: Agent, session: Session }
@@ -118,13 +121,14 @@ fn status(cwd: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
         let n: u64 = 0
         for s in ferry.list.sessions(a, cwd, LISTED * 4)? {
             if n == LISTED { break }
-            let items = ferry.carry.read(a, s.path, 0, "")?.items
+            let read = ferry.carry.read(a, s.path, 0, "")?
+            let items = read.items.clone()
             if items.len() == 0 { continue }
             if n == 0 { std.sys.Stdio.write_out("${title(a)}\n")? }
             n += 1
             some = true
             std.sys.Stdio.write_out("  ${ferry.turn.shorten_line(ferry.list.title(a, s, items, names)?, 70)}\n")?
-            let line = "    ${s.id}  ${ferry.list.age(s.modified, std.time.wall_ns())}, ${ferry.carry.turns(items)}"
+            let line = "    ${s.id}  ${ferry.list.age(s.modified, std.time.wall_ns())}, ${ferry.carry.length(read)}"
             let have: Vec<Agent> = Vec.new()
             for b in others(a) {
                 let k = ferry.carry.known(ledger, s.id, b) ?? continue
@@ -138,6 +142,12 @@ fn status(cwd: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
         }
     }
     if !some { std.sys.Stdio.write_out("No conversations in this folder.\n")? }
+    std.sys.Stdio.write_out(match ferry.background.state()? {
+        .On => "\nThe background is on.\n",
+        .Off => "\nThe background is off; ferry on starts it.\n",
+        .Stopped => "\nThe background is on but not running; see ${ferry.background.log_path()}\n",
+        .Terminal => "\nferry serve is running in a terminal.\n",
+    })?
 }
 
 /// The program `name` on `PATH`.
@@ -152,8 +162,16 @@ fn find_program(name: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Stop
     fail Stop { why: "$name is not on PATH", on: "" }
 }
 
-fn serve(a: Vec<str>) -> u8
-    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, Stop } {
+fn installed() -> Vec<Agent> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<Agent> = Vec.new()
+    for b in agents() { try { find_program(verb(b))?; out.push(b) } catch { Stop { .. } => {} } }
+    out
+}
+
+struct Serving { agents: Vec<Agent>, scripts: bool }
+
+/// What `ferry serve` and `ferry on` were asked to keep in line.
+fn serving(a: Vec<str>) -> Serving needs { std.sys.Fs, std.sys.Env } fails { Stop } {
     let scripts = false
     let list: Vec<Agent> = Vec.new()
     for i in 1..a.len() {
@@ -161,11 +179,45 @@ fn serve(a: Vec<str>) -> u8
         let b = named(a[i]) ?? fail Stop { why: "unknown option ${a[i]}; see ferry --help", on: "" }
         if !list.contains(b) { list.push(b) }
     }
-    if list.len() == 0 { for b in agents() { try { find_program(verb(b))?; list.push(b) } catch { Stop { .. } => {} } } }
+    if list.len() == 0 { list = installed() }
     if list.len() < 2 { fail Stop { why: "keeping conversations in line takes two agents; found ${if list.len() == 1 { "only ${title(list[0])}" } else { "none" }}", on: "" } }
+    Serving { agents: list, scripts }
+}
+
+/// Folders of the agents' programs, then the usual ones: all a server in the background has to find.
+fn search_path() -> str needs { std.sys.Fs, std.sys.Env } {
+    let dirs: Vec<str> = Vec.new()
+    for b in agents() {
+        let p = try { find_program(verb(b))? } catch { Stop { .. } => continue }
+        let d = (std.path.parent(p) ?? continue).clone()
+        if !ferry.carry.has(dirs, d) { dirs.push(d) }
+    }
+    for d in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] { if !ferry.carry.has(dirs, d) { dirs.push(d.clone()) } }
+    std.text.join(dirs, ":")
+}
+
+fn on(a: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Stop } {
+    let s = serving(a)?
+    // Named now, so what is kept in line is what this command says.
+    let args: Vec<str> = Vec.new()
+    if s.scripts { args.push("--scripts") }
+    for b in s.agents { args.push(verb(b)) }
+    ferry.background.on(args, search_path())?
+    std.sys.Stdio.write_out("On. ferry keeps ${joined(s.agents, "and")} in line in every folder, also after a restart.\nStop it with: ferry off\n")?
+}
+
+fn off() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Stop } {
+    let was = ferry.background.off()?
+    let rest = if ferry.background.state()? is .Terminal { " ferry serve is still running in a terminal; stop it there." } else { "" }
+    std.sys.Stdio.write_out(if was { "Off.$rest\n" } else { "It was not on.$rest\n" })?
+}
+
+fn serve(a: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, Stop } {
+    let s = serving(a)?
     std.sys.Fs.make_dir_all(ferry.link.dir())?
-    std.sys.Stdio.write_out("Keeping ${joined(list, "and")} in line. Press Ctrl-C to stop.\n")?
-    std.sys.Fs.with_lock("${ferry.link.dir()}/serve.lock", .ExclusiveNonBlocking, || ferry.serve.serve(list, scripts)) catch {
+    std.sys.Stdio.write_out("Keeping ${joined(s.agents, "and")} in line. Press Ctrl-C to stop.\n")?
+    std.sys.Fs.with_lock(ferry.background.lock_path(), .ExclusiveNonBlocking, || ferry.serve.serve(s.agents, s.scripts)) catch {
         e => if e.kind is .WouldBlock { fail Stop { why: "ferry serve is already running", on: "" } } else { fail e }
     }
     0
@@ -174,29 +226,83 @@ fn serve(a: Vec<str>) -> u8
 fn run(a: Vec<str>) -> u8
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.ProcSys, std.sys.Random, std.sys.Clock, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys }
     fails { std.sys.IoError, std.os.Errno, std.Malformed, std.json.Bad, Stop } {
+    if a.len() == 0 && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) { return start(std.sys.Fs.resolve(".")?)? }
     let verb: str = if a.len() == 0 { "--help" } else { a[0].clone() }
     if verb == "--help" || verb == "-h" || verb == "help" { std.sys.Stdio.write_out(USAGE)?; return 0 }
     if verb == "--version" || verb == "-V" { std.sys.Stdio.write_out("ferry $VERSION\n")?; return 0 }
     let cwd = std.sys.Fs.resolve(".")?
     if verb == "status" { status(cwd)?; return 0 }
     if verb == "serve" { return serve(a)? }
+    if verb == "on" { on(a)?; return 0 }
+    if verb == "off" { off()?; return 0 }
     let to = named(verb) ?? fail Stop { why: "unknown command $verb; see ferry --help", on: "" }
     let o = options(a)?
-    let program = if o.open { find_program(verb)? } else { "" }
+    if o.open { find_program(verb)? }
     std.sys.Fs.make_dir_all(ferry.link.dir())?
     let source = choose(to, cwd, o.session)? ?? return 130
+    go(source, to, cwd, o)?
+}
+
+/// Plain `ferry`: asks for the conversation, then for the agent.
+fn start(cwd: str) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.ProcSys, std.sys.Random, std.sys.Clock, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, std.json.Bad, Stop } {
+    let here = installed()
+    if here.len() < 2 { fail Stop { why: "switching takes two agents; found ${if here.len() == 1 { "only ${title(here[0])}" } else { "none" }}. See ferry --help", on: "" } }
+    let rows = ferry.list.rows(.None, cwd)?
+    if rows.len() == 0 {
+        std.sys.Stdio.write_out("No conversations in this folder yet. Talk to ${joined(here, "or")} here, then run ferry again.\nferry --help shows what else it does.\n")?
+        return 0
+    }
+    let ledger = ferry.link.load()?
+    let i: u64 = 0
+    loop {
+        if rows.len() > 1 { i = ferry.pick.run(.None, rows, i)? ?? return 130 }
+        let r = rows[i]
+        let items = ferry.carry.read(r.from, r.session.path, 0, "")?.items
+        let choices: Vec<ferry.target.Choice> = Vec.new()
+        let at: u64 = 0
+        let last = ferry.carry.last_stop(ledger, r.session.id)
+        for b in here {
+            if b == r.from { continue }
+            if last == .Some(b) { at = choices.len() }
+            choices.push(ferry.target.Choice { agent: b, has: ferry.target.has(ferry.list.missing(r.from, b, r.session, items, ledger)?) })
+        }
+        if here.contains(r.from) { choices.push(ferry.target.Choice { agent: r.from, has: "where it is now" }) }
+        match ferry.target.run(r.title, choices, at, rows.len() > 1)? {
+            .Go { to } => {
+                if to == r.from { open(to, r.session.id, Vec.new())?; return 0 }
+                std.sys.Fs.make_dir_all(ferry.link.dir())?
+                return go(source(r), to, cwd, Options { session: "", open: true, rest: Vec.new() })?
+            }
+            .Back => {}
+            .Cancel => return 130,
+        }
+    }
+}
+
+/// Carries `source` to `to` and opens it there, or says how to.
+fn go(source: Source, to: Agent, cwd: str, o: Options) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.ProcSys, std.sys.Random, std.sys.Clock }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, std.json.Bad, Stop } {
     // One switch at a time: two would both read the ledger before either wrote it.
     let done = std.sys.Fs.with_lock("${ferry.link.dir()}/lock", .Exclusive, || ferry.carry.carry(source.from, to, cwd, source.session, true)?)?
     std.sys.Stdio.write_out("${done.said}\n")?
     if done.note.len > 0 { std.sys.Stdio.write_out("${done.note}\n")? }
-    let argv: Vec<str> = match to { .Codex => ["codex", "resume", done.id], .Antigravity => ["agy", "--conversation", done.id], _ => [verb, "--resume", done.id] }
-    for r in o.rest { argv.push(r.clone()) }
-    if !o.open {
-        std.sys.Stdio.write_out("Open it with: ${std.text.join(argv, " ")}\n")?
-        return 0
-    }
-    std.sys.exec_replace(program, argv, std.sys.Env.snapshot())?
+    if o.open { open(to, done.id, o.rest)? } else { std.sys.Stdio.write_out("Open it with: ${std.text.join(command(to, done.id, o.rest), " ")}\n")? }
     0
+}
+
+/// What opens session `id` in agent `a`.
+fn command(a: Agent, id: str, rest: Vec<str>) -> Vec<str> {
+    let argv: Vec<str> = match a { .Codex => ["codex", "resume", id.clone()], .Antigravity => ["agy", "--conversation", id.clone()], _ => [verb(a), "--resume", id.clone()] }
+    for r in rest { argv.push(r.clone()) }
+    argv
+}
+
+/// Becomes the agent, with session `id` open.
+fn open(a: Agent, id: str, rest: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.ProcSys } fails { std.os.Errno, Stop } {
+    std.sys.exec_replace(find_program(verb(a))?, command(a, id, rest), std.sys.Env.snapshot())?
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.ProcSys, std.sys.Random, std.sys.Clock } {

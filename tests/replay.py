@@ -12,6 +12,7 @@ import hashlib
 import http.server
 import json
 import os
+import plistlib
 import pty
 import re
 import select
@@ -352,7 +353,10 @@ def compacted(first, second):
     assert marker in open(original).read(), "the session was not compacted"
     w.talk(first, "SAY-three", old)
     before = digest(original)
-    b, _ = w.ferry(second, "--no-open")
+    _, said = w.ferry("status")
+    assert "older ones compacted" in said, said
+    b, said = w.ferry(second, "--no-open")
+    assert "Carried the summary and" in said or first == "codex", said
     text = w.talk(second, "SAY-four", b)
     once(text, "SAY-three", "SAY-four")
     assert "SAY-two" in text, "the compacted part left no trace"
@@ -390,11 +394,17 @@ def still_open():
 
 def picked(w, keys, *args):
     """Runs ferry in a terminal, sends `keys` once the list is up and returns its status and output."""
+    return asked(w, [(b"enter continue", keys)], *args)
+
+
+def asked(w, steps, *args):
+    """Runs ferry in a terminal and sends the keys of each step once its text has appeared."""
+    steps = list(steps)
     pid, fd = pty.fork()
     if pid == 0:
         os.chdir(w.work)
         os.execve(FERRY, [FERRY, *args], {**w.env, "TERM": "xterm-256color"})
-    out, sent, end = b"", False, time.time() + 20
+    out, seen, end = b"", 0, time.time() + 20
     while time.time() < end:
         if select.select([fd], [], [], 0.1)[0]:
             try:
@@ -404,9 +414,9 @@ def picked(w, keys, *args):
             if not got:
                 break
             out += got
-        if not sent and b"enter continue" in out:
-            os.write(fd, keys)
-            sent = True
+        if steps and steps[0][0] in out[seen:]:
+            seen = len(out)
+            os.write(fd, steps.pop(0)[1])
     return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), out.decode(errors="replace")
 
 
@@ -434,6 +444,104 @@ def choosing():
     assert "continued in a newer copy" in out and out.count("SAY-newer") == 3, out
     _, out = picked(w, b"\x1b", "codex", "--no-open")
     assert "2 conversations here" in out, out
+    return w.name
+
+
+def asking():
+    """Plain ferry asks for the conversation and the agent, and opens it there."""
+    w = World("plain ferry asks for everything")
+    code, out, _ = w.sh(FERRY)
+    assert code == 0 and "usage:" in out, "without a terminal there is nobody to ask"
+    code, out = asked(w, [])
+    assert code == 0 and "No conversations in this folder yet" in out, out
+    # Stand-ins for the agents show how they were opened.
+    bin = f"{w.dir}/bin"
+    os.makedirs(bin)
+    for name in ("claude", "codex", "grok", "agy"):
+        with open(f"{bin}/{name}", "w") as f:
+            f.write(f'#!/bin/sh\necho "opened {name} $*"\n')
+        os.chmod(f"{bin}/{name}", 0o755)
+    real = w.env["PATH"]
+
+    def plain(*steps):
+        w.env["PATH"] = f"{bin}:{real}"
+        try:
+            return asked(w, steps)
+        finally:
+            w.env["PATH"] = real
+
+    lst, where = b"enter continue", b"enter open"
+    w.claude("SAY-older")
+    code, out = plain((where, b"\r"))
+    assert code == 0 and "enter continue" not in out and "esc cancel" in out and "opened codex resume" in out, out
+    w.codex("SAY-newer")
+    code, out = plain((lst, b"\r"), (where, b"\x1b[B\r"))
+    assert code == 0 and "opened grok --resume" in out, out
+    # It is in Grok now, and the agent it was in before comes first. Escape leads back to the list.
+    code, out = plain((lst, b"\r"), (where, b"\x1b"), (lst, b"\r"), (where, b"\r"))
+    assert code == 0 and "all there already" in out and "opened codex resume" in out, out
+    before = [digest(p) for p in w.logs("codex")]
+    code, out = plain((lst, b"\r"), (where, b"\x1b[A" + b"\r"))
+    assert code == 0 and "where it is now" in out and before == [digest(p) for p in w.logs("codex")], out
+    assert "SAY-newer" in open(w.logs("grok")[0]).read()
+    assert plain((lst, b"\x03"))[0] == 130 and plain((lst, b"\r"), (where, b"\x03"))[0] == 130
+    return w.name
+
+
+LAUNCHCTL = """#!%s
+import os, plistlib, signal, subprocess, sys
+state = os.path.dirname(os.path.abspath(__file__)) + "/launchd.pid"
+if sys.argv[1] == "bootstrap":
+    with open(sys.argv[3], "rb") as f:
+        job = plistlib.load(f)
+    log = open(job["StandardOutPath"], "ab")
+    p = subprocess.Popen(job["ProgramArguments"], env=job["EnvironmentVariables"], cwd="/", stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+    open(state, "w").write(str(p.pid))
+elif sys.argv[1] == "bootout":
+    if not os.path.exists(state):
+        sys.exit(3)
+    os.kill(int(open(state).read()), signal.SIGTERM)
+    os.remove(state)
+""" % sys.executable
+
+
+def in_the_background():
+    """`ferry on` keeps agents in line without a terminal, and `ferry off` leaves nothing behind."""
+    w = World("on and off")
+    os.makedirs(f"{w.dir}/bin")
+    with open(f"{w.dir}/bin/launchctl", "w") as f:
+        f.write(LAUNCHCTL)
+    os.chmod(f"{w.dir}/bin/launchctl", 0o755)
+    w.env["PATH"] = f"{w.dir}/bin:{w.env['PATH']}"
+    item = f"{w.dir}/Library/LaunchAgents/com.neethanwu.ferry.plist"
+    assert "off" in w.ferry("status")[1] and "It was not on" in w.ferry("off")[1]
+    with Serving(w, "claude", "codex") as s:
+        s.p.stdout.readline()
+        _, said = w.ferry("on", ok=False)
+        assert "running in a terminal" in said and not os.path.exists(item), said
+        assert "running in a terminal" in w.ferry("status")[1]
+    try:
+        _, said = w.ferry("on", "--scripts", "claude", "codex")
+        assert "keeps Claude Code and Codex in line" in said, said
+        subprocess.run(["plutil", "-lint", "-s", item], check=True)
+        assert "The background is on." in w.ferry("status")[1]
+        w.claude("SAY-one")
+        end = time.time() + 20
+        while time.time() < end and not any(b"SAY-one" in content(p) for p in w.logs("codex")):
+            time.sleep(0.2)
+        log = open(f"{w.dir}/ferry/serve.log").read()
+        assert w.logs("codex"), log
+        # Turning it on again takes the new choice.
+        w.ferry("on", "claude", "grok")
+        with open(item, "rb") as f:
+            assert plistlib.load(f)["ProgramArguments"][1:] == ["serve", "claude", "grok"]
+        os.kill(int(open(f"{w.dir}/bin/launchd.pid").read()), 9)
+        time.sleep(0.3)
+        assert "not running" in w.ferry("status")[1]
+    finally:
+        _, said = w.ferry("off")
+    assert said.startswith("Off.") and not os.path.exists(item), said
+    assert "The background is off" in w.ferry("status")[1]
     return w.name
 
 
@@ -698,7 +806,7 @@ def main():
     cases = [lambda: round_trip("claude", "codex"), lambda: round_trip("codex", "claude"), lambda: round_trip("claude", "grok"),
              lambda: round_trip("grok", "codex"), lambda: round_trip("claude", "agy"), lambda: round_trip("agy", "codex"), lambda: round_trip("agy", "grok"),
              all_four, open_in_antigravity, all_three, serving_all, both_moved,
-             lambda: compacted("claude", "codex"), lambda: compacted("codex", "claude"), still_open, nothing_there, killed_halfway, choosing,
+             lambda: compacted("claude", "codex"), lambda: compacted("codex", "claude"), still_open, nothing_there, killed_halfway, choosing, asking, in_the_background,
              lambda: serving("claude", "codex"), lambda: serving("codex", "claude"), lambda: serving("grok", "claude"),
              lambda: serving("agy", "claude"), lambda: serving("codex", "agy"), serving_politely]
     failed = 0

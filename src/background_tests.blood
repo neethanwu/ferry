@@ -1,0 +1,7 @@
+namespace ferry.background
+
+test "the login item survives any path" {
+    let out = plist(["/Users/a & b/<bin>/ferry", "serve"], [Setting { name: "HOME", value: "/Users/a & b" }], "/tmp/log")
+    assert std.text.contains(out, "    <string>/Users/a &amp; b/&lt;bin&gt;/ferry</string>\n    <string>serve</string>\n")
+    assert std.text.contains(out, "<key>HOME</key><string>/Users/a &amp; b</string>")
+}

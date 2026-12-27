@@ -1,0 +1,72 @@
+/// The second question of plain `ferry`: which agent to continue the chosen conversation in.
+namespace ferry.target
+
+/// Lines around the agents: heading, keys and the gaps between.
+const AROUND: u64 = 4
+
+pub struct Choice {
+    agent: ferry.Agent
+    /// What it has of the conversation.
+    has: str
+}
+
+pub struct State {
+    title: str
+    choices: Vec<Choice>
+    at: u64
+    /// There is a list to go back to.
+    back: bool
+    done: bool
+}
+
+/// What an agent that misses `n` turns has; `.None` when it never saw the conversation.
+pub fn has(n: Option<u64>) -> str {
+    match n { .None => "new there", .Some(k) => if k == 0 { "all there already" } else { "${ferry.carry.plural(k)} to add" } }
+}
+
+pub fn key(mut s: State, ev: terminal.Event) -> tui.Action {
+    match ev {
+        .Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE { return .None }
+            let ctrl = mods & terminal.MOD_CTRL != 0
+            let n = s.choices.len()
+            if code == terminal.KEY_UP || (ctrl && (code == 'p' || code == 'k')) { s.at = (s.at + n - 1) % n; return .Redraw }
+            if code == terminal.KEY_DOWN || (ctrl && (code == 'n' || code == 'j')) { s.at = (s.at + 1) % n; return .Redraw }
+            if code == terminal.KEY_ENTER { s.done = true; return .Quit }
+            if ctrl && code == 'c' { s.back = false; return .Quit }
+            if code == terminal.KEY_ESCAPE { return .Quit }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+pub fn draw(mut s: State, mut v: tui.View<ferry.pick.Msg>) {
+    let t = v.theme()
+    v.col(tui.Box { width: .Fill, height: .Fill, padding: tui.Insets.x(1) }) { mut v =>
+        v.row(tui.Box { width: .Fill, gap: 2 }) { mut v =>
+            v.text("Continue in", .{ bold: true })
+            v.text(s.title, .{ width: .Fill, foreground: t.quiet.foreground })
+        }
+        v.text("")
+        for i in 0..s.choices.len() {
+            let c = s.choices[i]
+            let here = i == s.at
+            v.row(tui.Box { width: .Fill, gap: 2, background: if here { t.selected } else { tui.Color {} }, padding: tui.Insets { right: 1 } }) { mut v =>
+                v.text(if here { "▌ ${ferry.title(c.agent)}" } else { "  ${ferry.title(c.agent)}" }, .{ width: .Fill, bold: here, foreground: if here { t.title.foreground } else { t.text.foreground } })
+                v.text(c.has, .{ foreground: t.quiet.foreground })
+            }
+        }
+        v.text("")
+        v.text(if s.back { "  ↑↓ choose   enter open   esc back" } else { "  ↑↓ choose   enter open   esc cancel" }, .{ foreground: t.faint.foreground })
+    }
+}
+
+pub enum Answer { Go { to: ferry.Agent }, Back, Cancel }
+
+pub fn run(title: str, choices: Vec<Choice>, at: u64, back: bool) -> Answer
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } fails { std.sys.IoError } {
+    let s = State { title: title.clone(), choices: choices.clone(), at, back, done: false }
+    ferry.pick.show((AROUND + choices.len()).to_u16(), mut s, { mut s, mut v => draw(mut s, mut v) }, { mut s, ev, _rx => key(mut s, ev) })?
+    if s.done { .Go { to: s.choices[s.at].agent } } else if s.back { .Back } else { .Cancel }
+}

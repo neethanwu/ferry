@@ -3,12 +3,12 @@ namespace ferry.pick
 fn row(title: str, turns: u64, fresh: u64, linked: bool, age_s: i64) -> ferry.list.Row {
     ferry.list.Row {
         from: .Claude, session: ferry.Session { id: title.clone(), path: "", modified: 10_000_000_000_000_000 - age_s * 1_000_000_000 },
-        title: title.clone(), turns, fresh, linked, user: "please $title", agent: "", mirror: false,
+        title: title.clone(), turns, length: ferry.carry.plural(turns), fresh, linked, user: "please $title", agent: "", mirror: false,
     }
 }
 
 fn sample() -> State {
-    state(.Codex, [row("Fix the login bug", 2, 2, false, 120), row("Add dark mode", 5, 1, true, 4_000), row("Slow build", 1, 0, true, 100_000)], 10_000_000_000_000_000)
+    state(.Some(.Codex), [row("Fix the login bug", 2, 2, false, 120), row("Add dark mode", 5, 1, true, 4_000), row("Slow build", 1, 0, true, 100_000)], 10_000_000_000_000_000)
 }
 
 fn press(mut s: State, code: u32) -> tui.Action { key(mut s, .Key { code, mods: 0, kind: terminal.KEY_PRESS }, b"") }
@@ -68,7 +68,7 @@ test "a row says when, and what Enter would carry" {
 test "the row under the cursor stays in view in a small window" {
     let rows: Vec<ferry.list.Row> = Vec.new()
     for i in 0..30 { rows.push(row("Talk $i.", 1, 1, false, 60)) }
-    let s = state(.Codex, rows, 10_000_000_000_000_000)
+    let s = state(.Some(.Codex), rows, 10_000_000_000_000_000)
     for _ in 0..20 { press(mut s, terminal.KEY_DOWN) }
     assert std.text.contains(screen(mut s, 80, 17), "Talk 20.")
     assert std.text.contains(screen(mut s, 40, 12), "Talk 20.")
@@ -80,9 +80,15 @@ test "rows say which agent they are from when that differs" {
     assert !std.text.contains(screen(mut s, 80, 12), "Grok Build")
     let other = row("Try the new model", 1, 1, false, 30)
     other.from = .Grok
-    let t = state(.Codex, [other, row("Slow build", 1, 0, true, 60)], 10_000_000_000_000_000)
+    let t = state(.Some(.Codex), [other, row("Slow build", 1, 0, true, 60)], 10_000_000_000_000_000)
     let shown = screen(mut t, 80, 12)
     assert std.text.contains(shown, "Grok Build")
     typing(mut t, "claude")
     assert t.hits.len() == 1
+}
+
+test "without a target a row only says how long it is" {
+    let s = state(.None, [row("Fix the login bug", 2, 2, false, 120)], 10_000_000_000_000_000)
+    let shown = screen(mut s, 80, 12)
+    assert std.text.contains(shown, "Continue a conversation") && std.text.contains(shown, "2 turns") && !std.text.contains(shown, "new to")
 }

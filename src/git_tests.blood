@@ -1,0 +1,10 @@
+namespace ferry.git
+
+test "Git is only asked inside a repository" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a/repo/.git")?
+        std.sys.Fs.make_dir_all("/a/repo/src/deep")?
+        assert in_repository("/a/repo") && in_repository("/a/repo/src/deep")
+        assert !in_repository("/a") && !in_repository("/")
+    }
+}

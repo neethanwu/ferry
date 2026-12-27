@@ -30,6 +30,10 @@ pub struct Read {
     tip: str
     /// The conversation no longer continues from the point asked for (it was rewound).
     rewound: bool
+    /// Older turns were compacted away in this session.
+    compacted: bool
+    /// Items at the start that sum those turns up. They read like something the user said.
+    summaries: u64
 }
 
 const NO_RESULT: str = "[ferry: the call was interrupted, no result was recorded]"

@@ -132,7 +132,7 @@ pub fn read(path: str, from: u64, tip: str) -> ferry.turn.Read needs { std.sys.F
         // The step carried last has to be there still. Those after it are read again: they were not
         // part of the conversation, and a rewind may have put others in their place.
         let same = rows.len() > 0 && number(rows, 0, 0) == first && (tip.len == 0 || mark(first, bytes(rows, 0, 3).view_of()) == tip)
-        if !same { return ferry.turn.Read { items: Vec.new(), end: from, tip: tip.clone(), rewound: true } }
+        if !same { return ferry.turn.Read { items: Vec.new(), end: from, tip: tip.clone(), rewound: true, compacted: false, summaries: 0 } }
         row = 1
     }
     let asked: u64 = 0
@@ -151,7 +151,7 @@ pub fn read(path: str, from: u64, tip: str) -> ferry.turn.Read needs { std.sys.F
     let out: Vec<ferry.turn.Item> = Vec.new()
     for it in settled { if it.offset < upto { out.push(it.clone()) } }
     let last: str = if out.len() > 0 { out[out.len() - 1].id.clone() } else { tip.clone() }
-    ferry.turn.Read { items: move out, end: upto, tip: last, rewound: false }
+    ferry.turn.Read { items: move out, end: upto, tip: last, rewound: false, compacted: false, summaries: 0 }
 }
 
 fn step(kind: i64, id: str, offset: u64, meta: [u8], data: [u8], mut out: Vec<ferry.turn.Item>) {

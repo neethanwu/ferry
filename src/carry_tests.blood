@@ -1,0 +1,15 @@
+namespace ferry.carry
+
+fn said(n: u64, compacted: bool, summaries: u64) -> ferry.turn.Read {
+    let items: Vec<ferry.turn.Item> = Vec.new()
+    for i in 0..n { items.push(ferry.turn.Item { at: "", offset: i, id: "", part: .User { text: "x" } }) }
+    ferry.turn.Read { items: move items, end: n, tip: "", rewound: false, compacted, summaries }
+}
+
+test "a summary of compacted turns is not counted as a turn" {
+    assert length(said(2, false, 0)) == "2 turns"
+    assert length(said(2, true, 1)) == "1 turn, older ones compacted"
+    assert length(said(1, true, 1)) == "compacted, nothing said since"
+    assert length(said(3, true, 0)) == "3 turns, older ones compacted"
+    assert carried(said(3, true, 1).items, said(3, true, 1), 0) == "the summary and 2 turns"
+}

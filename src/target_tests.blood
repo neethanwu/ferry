@@ -1,0 +1,40 @@
+namespace ferry.target
+
+fn sample(back: bool) -> State {
+    State { title: "Fix the login bug", choices: [Choice { agent: .Codex, has: has(.Some(3)) }, Choice { agent: .Grok, has: has(.None) }, Choice { agent: .Antigravity, has: has(.Some(0)) }], at: 0, back, done: false }
+}
+
+fn press(mut s: State, code: u32, mods: u8) -> tui.Action { key(mut s, .Key { code, mods, kind: terminal.KEY_PRESS }) }
+
+fn screen(mut s: State) -> str {
+    let app = tui.TestApp.new<ferry.pick.Msg>(70, 7)
+    app.draw { mut v => draw(mut s, mut v) }
+    app.text()
+}
+
+test "every agent says what it has of the conversation" {
+    let s = sample(true)
+    let shown = screen(mut s)
+    for want in ["Continue in", "Fix the login bug", "3 turns to add", "new there", "all there already", "esc back"] { assert std.text.contains(shown, want) }
+    let t = sample(false)
+    assert std.text.contains(screen(mut t), "esc cancel")
+}
+
+test "the arrows wrap and Enter takes the agent" {
+    let s = sample(true)
+    press(mut s, terminal.KEY_UP, 0)
+    assert s.at == 2
+    press(mut s, terminal.KEY_DOWN, 0)
+    press(mut s, terminal.KEY_DOWN, 0)
+    assert press(mut s, terminal.KEY_ENTER, 0) is .Quit
+    assert s.done && s.at == 1
+}
+
+test "Escape goes back to the list, Ctrl-C does not" {
+    let s = sample(true)
+    assert press(mut s, terminal.KEY_ESCAPE, 0) is .Quit
+    assert !s.done && s.back
+    let t = sample(true)
+    assert press(mut t, 'c', terminal.MOD_CTRL) is .Quit
+    assert !t.done && !t.back
+}

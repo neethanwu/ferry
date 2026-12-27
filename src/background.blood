@@ -1,0 +1,110 @@
+/// `ferry on` and `ferry off`: `ferry serve` as a login item that launchd starts and keeps running.
+namespace ferry.background
+
+const LABEL: str = "com.neethanwu.ferry"
+
+fn home() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "" }
+fn plist_path() -> str needs { std.sys.Env } { "${home()}/Library/LaunchAgents/$LABEL.plist" }
+pub fn log_path() -> str needs { std.sys.Env } { "${ferry.link.dir()}/serve.log" }
+pub fn lock_path() -> str needs { std.sys.Env } { "${ferry.link.dir()}/serve.lock" }
+
+@derive(Copy, Eq)
+pub enum State { Off, On, Stopped, Terminal }
+
+/// Whether `ferry serve` runs, and who started it.
+pub fn state() -> State needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let installed = std.sys.Fs.exists(plist_path())?
+    let runs = ferry.held(lock_path(), .ExclusiveNonBlocking)?
+    if installed { if runs { .On } else { .Stopped } } else if runs { .Terminal } else { .Off }
+}
+
+pub struct Setting { name: str, value: str }
+
+/// What the login item needs from here: launchd starts it with an almost empty environment.
+fn environment(path: str) -> Vec<Setting> needs { std.sys.Env } {
+    let out: Vec<Setting> = [Setting { name: "HOME", value: home() }, Setting { name: "PATH", value: path.clone() }]
+    for name in ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "GROK_HOME", "FERRY_HOME"] {
+        if std.sys.Env.var_non_empty(name) is .Some(v) { out.push(Setting { name: name.clone(), value: v }) }
+    }
+    out
+}
+
+fn text(s: str) -> str {
+    let out: str = "<string>"
+    for c in s.chars() {
+        if c == '&' { out.push("&amp;") } else if c == '<' { out.push("&lt;") } else if c == '>' { out.push("&gt;") } else { std.text.push_char(mut out, c) }
+    }
+    out.push("</string>")
+    out
+}
+
+/// The login item. It is started again when it ends other than by `ferry off`: after a crash, or once
+/// a `ferry serve` in a terminal has made way.
+pub fn plist(program: Vec<str>, env: Vec<Setting>, log: str) -> str {
+    let out: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n"
+    out.push("  <key>Label</key>${text(LABEL)}\n  <key>ProgramArguments</key>\n  <array>\n")
+    for a in program { out.push("    ${text(a)}\n") }
+    out.push("  </array>\n  <key>EnvironmentVariables</key>\n  <dict>\n")
+    for e in env { out.push("    <key>${e.name}</key>${text(e.value)}\n") }
+    out.push("  </dict>\n  <key>RunAtLoad</key><true/>\n  <key>KeepAlive</key>\n  <dict>\n    <key>SuccessfulExit</key><false/>\n  </dict>\n")
+    out.push("  <key>ThrottleInterval</key><integer>30</integer>\n")
+    out.push("  <key>StandardOutPath</key>${text(log)}\n  <key>StandardErrorPath</key>${text(log)}\n</dict>\n</plist>\n")
+    out
+}
+
+fn ask(program: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    std.sys.Process.run_status(cmd)?
+}
+
+/// launchd's name for the session of the logged-in user.
+fn domain() -> str needs { std.sys.Process } fails { std.sys.IoError } { "gui/${std.text.trim(ask("id", ["-u"])?.stdout)}" }
+
+/// Waits until the server runs, or no longer does.
+fn settles(running: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0..50 {
+        if ferry.held(lock_path(), .ExclusiveNonBlocking)? == running { return true }
+        std.time.sleep(std.time.millis(100))
+    }
+    false
+}
+
+/// Starts `ferry serve` with `args` now and at every login. `path` is where it finds the agents.
+pub fn on(args: Vec<str>, path: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, ferry.Stop } {
+    if state()? is .Terminal { fail ferry.Stop { why: "ferry serve is running in a terminal; stop it there first", on: "" } }
+    let program: Vec<str> = [std.sys.Process.self_path()?, "serve"]
+    for a in args { program.push(a.clone()) }
+    off()?
+    std.sys.Fs.make_dir_all(ferry.link.dir())?
+    // Only the current run is worth reading.
+    std.sys.Fs.write(log_path(), Vec.new())?
+    std.sys.Fs.make_dir_all("${home()}/Library/LaunchAgents")?
+    std.sys.Fs.write_atomic(plist_path(), std.bytes.of_str(plist(program, environment(path), log_path())))?
+    let to = domain()?
+    let said: str = ""
+    // launchd can still be busy taking the previous one down.
+    for _ in 0..10 {
+        let out = ask("launchctl", ["bootstrap", to.clone(), plist_path()])?
+        if out.status == std.sys.Exit.Code(0) {
+            if settles(true)? { return }
+            let log = std.sys.Fs.read_text(log_path()) catch { _ => "" }
+            fail ferry.Stop { why: "the background did not start; ${if log.len > 0 { std.text.trim(log).clone() } else { "see ${log_path()}" }}", on: "" }
+        }
+        said = ferry.list.line("${out.stdout} ${out.stderr}")
+        std.time.sleep(std.time.millis(300))
+    }
+    std.sys.Fs.remove(plist_path())?
+    fail ferry.Stop { why: "macOS did not accept the login item: $said", on: "" }
+}
+
+/// Stops the background and removes the login item; false when there was none.
+pub fn off() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, ferry.Stop } {
+    if !std.sys.Fs.exists(plist_path())? { return false }
+    // It fails when the item was not running, which is as good.
+    ask("launchctl", ["bootout", "${domain()?}/$LABEL"])?
+    std.sys.Fs.remove(plist_path())?
+    if !settles(false)? { fail ferry.Stop { why: "the login item is gone, but ferry serve is still running", on: "" } }
+    true
+}

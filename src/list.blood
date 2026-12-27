@@ -6,6 +6,8 @@ pub struct Row {
     session: ferry.Session
     title: str
     turns: u64
+    /// Its length in words.
+    length: str
     /// Turns the target agent does not have yet.
     fresh: u64
     /// The target agent already has a session for this conversation.
@@ -26,20 +28,20 @@ pub fn sessions(a: ferry.Agent, cwd: str, max: u64) -> Vec<ferry.Session> needs 
 }
 
 /// Conversations that can be carried to `to`, newest first and each one once. Those the user last saw
-/// in `to` itself are left out unless there are no others.
-pub fn rows(to: ferry.Agent, cwd: str) -> Vec<Row>
+/// in `to` itself are left out unless there are no others. Without `to`, every conversation in the folder.
+pub fn rows(to: Option<ferry.Agent>, cwd: str) -> Vec<Row>
     needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let ledger = ferry.link.load()?
     let all: Vec<Row> = Vec.new()
     let said: Vec<Vec<ferry.turn.Item>> = Vec.new()
-    for from in ferry.others(to) {
+    for from in match to { .Some(t) => ferry.others(t), .None => ferry.agents() } {
         let names = titles(from)
         let found = sessions(from, cwd, RECENT)?
         for i in 0..std.num.min(found.len(), RECENT) {
-            let items = ferry.carry.read(from, found[i].path, 0, "")?.items
+            let read = ferry.carry.read(from, found[i].path, 0, "")?
             // An agent that was opened and closed again leaves a log without a conversation.
-            if items.len() == 0 { continue }
-            if row(from, to, found[i], items, ledger, names)? is .Some(r) { all.push(r); said.push(items) }
+            if read.items.len() == 0 { continue }
+            if row(from, to, found[i], read, ledger, names)? is .Some(r) { all.push(r); said.push(read.items.clone()) }
         }
     }
     let once: Vec<Row> = Vec.new()
@@ -71,11 +73,12 @@ pub fn titles(a: ferry.Agent) -> std.Map<str, str> needs { std.sys.Fs, std.sys.E
     if a is .Codex { ferry.codex.titles() } else { std.Map.new() }
 }
 
-fn row(from: ferry.Agent, to: ferry.Agent, s: ferry.Session, items: Vec<ferry.turn.Item>, ledger: ferry.link.Ledger, names: std.Map<str, str>) -> Option<Row>
+fn row(from: ferry.Agent, to: Option<ferry.Agent>, s: ferry.Session, read: ferry.turn.Read, ledger: ferry.link.Ledger, names: std.Map<str, str>) -> Option<Row>
     needs { std.sys.Fs } fails { std.sys.IoError } {
+    let items = read.items.clone()
     let r = Row {
-        from, session: s.clone(), title: title(from, s, items, names)?,
-        turns: ferry.carry.count(items), fresh: 0, linked: false, user: "", agent: "", mirror: false,
+        from, session: s.clone(), title: title(from, s, items, names)?, turns: ferry.carry.count(items),
+        length: ferry.carry.length(read), fresh: 0, linked: false, user: "", agent: "", mirror: false,
     }
     r.fresh = r.turns
     for it in items {
@@ -93,16 +96,21 @@ fn row(from: ferry.Agent, to: ferry.Agent, s: ferry.Session, items: Vec<ferry.tu
             if ferry.carry.moved_on(ledger, s.id) { return .None }
             r.mirror = brought(ledger, s.id, l.offset)
         }
-        if ferry.carry.known(ledger, s.id, to) is .Some(k) {
-            let mine = ferry.carry.side(ledger.links[k], s.id)
-            r.linked = true
-            r.fresh = ferry.carry.count(ferry.carry.read(from, s.path, mine.offset, mine.tip)?.items)
-        } else if ferry.carry.search(ledger, s.id, to, items, new.rewound)? is .Some(f) {
-            r.linked = true
-            r.fresh = ferry.carry.count(f.fresh)
-        }
+        if to is .Some(t) { if missing(from, t, s, items, ledger)? is .Some(n) { r.linked = true; r.fresh = n } }
     }
     .Some(r)
+}
+
+/// Turns of session `s` that `to` does not have yet, or `.None` when it has nothing of the conversation.
+pub fn missing(from: ferry.Agent, to: ferry.Agent, s: ferry.Session, items: Vec<ferry.turn.Item>, ledger: ferry.link.Ledger) -> Option<u64>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if ferry.carry.known(ledger, s.id, to) is .Some(k) {
+        let mine = ferry.carry.side(ledger.links[k], s.id)
+        return .Some(ferry.carry.count(ferry.carry.read(from, s.path, mine.offset, mine.tip)?.items))
+    }
+    let l = ferry.carry.latest(ledger, s.id) ?? return .None
+    let back = ferry.carry.read(from, s.path, l.offset, l.tip)?.rewound
+    match ferry.carry.search(ledger, s.id, to, items, back)? { .Some(f) => .Some(ferry.carry.count(f.fresh)), .None => .None }
 }
 
 /// Whether the end of session `id`, at `offset`, was written by Ferry without the user asking for it.

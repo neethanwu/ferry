@@ -86,12 +86,14 @@ pub fn read(path: str, from: u64, tip: str) -> ferry.turn.Read needs { std.sys.F
     let data = buf.view_of()
     let items: Vec<ferry.turn.Item> = Vec.new()
     let rewound = false
+    let summaries: u64 = 0
     let at: u64 = 0
     let end: u64 = 0
     while at < data.len() {
         let nl = std.bytes.find_byte(data, at, data.len(), '\n')
         if nl >= data.len() { break }
         if nl > at {
+            if from == 0 && base > 0 && at == 0 { summaries = summed(data[at..nl]) }
             let dropped = try { record(std.json.Cursor.new(data[at..nl]), base + at, from == 0, mut items)? } catch { std.json.Bad => 0 }
             for _ in 0..dropped { if !drop_turn(mut items) && from > 0 { rewound = true } }
         }
@@ -100,7 +102,7 @@ pub fn read(path: str, from: u64, tip: str) -> ferry.turn.Read needs { std.sys.F
     }
     let (done, upto) = ferry.turn.settle(items, base + end)
     let last = if done.len() > 0 { done[done.len() - 1].id.clone() } else { tip.clone() }
-    ferry.turn.Read { items: move done, end: upto, tip: last, rewound }
+    ferry.turn.Read { items: move done, end: upto, tip: last, rewound, compacted: from == 0 && base > 0, summaries }
 }
 
 /// Removes the last user message and what followed it; false when there was none.
@@ -180,6 +182,11 @@ fn injected(t: str) -> bool {
         if t.starts_with(p) { return true }
     }
     false
+}
+
+/// How many items `retained` makes of a compaction's own summary: one, or none when it is encrypted.
+fn summed(line: [u8]) -> u64 {
+    try { if (std.json.Cursor.new(line).field("payload")?.opt_str("message")? ?? "").len > 0 { 1 } else { 0 } } catch { std.json.Bad => 0 }
 }
 
 struct Kept { order: u64, user: bool, text: str }

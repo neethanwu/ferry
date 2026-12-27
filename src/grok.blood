@@ -105,7 +105,7 @@ pub fn read(path: str, from: u64) -> ferry.turn.Read needs { std.sys.Fs } fails 
         end = at
     }
     let (done, upto) = ferry.turn.settle(r.items, from + end)
-    ferry.turn.Read { items: move done, end: upto, tip: "", rewound: r.rewound }
+    ferry.turn.Read { items: move done, end: upto, tip: "", rewound: r.rewound, compacted: false, summaries: 0 }
 }
 
 fn record(c: std.json.Cursor, offset: u64, partial: bool, mut r: Reading) fails { std.json.Bad } {

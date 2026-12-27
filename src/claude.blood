@@ -264,8 +264,10 @@ pub fn read(path: str, from: u64, tip: str) -> ferry.turn.Read needs { std.sys.F
     for k in kept { keep.insert(k.clone(), true) }
 
     let items: Vec<ferry.turn.Item> = Vec.new()
+    let summaries: u64 = 0
     if fresh {
         for i in 0..recs.len() { if recs[i].summary && recs[i].offset >= cut { take(recs[i], data, mut items) } }
+        summaries = items.len()
         for i in 0..recs.len() { if recs[i].offset < cut && keep.contains_str(recs[i].uuid) { take(recs[i], data, mut items) } }
     }
     // A tip outside the window was compacted away, which is not a rewind.
@@ -277,7 +279,7 @@ pub fn read(path: str, from: u64, tip: str) -> ferry.turn.Read needs { std.sys.F
     }
     let (done, upto) = ferry.turn.settle(items, end)
     let last = if done.len() > 0 { done[done.len() - 1].id.clone() } else { tip.clone() }
-    ferry.turn.Read { items: move done, end: upto, tip: last, rewound }
+    ferry.turn.Read { items: move done, end: upto, tip: last, rewound, compacted: fresh && cut > 0, summaries }
 }
 
 fn take(r: Rec, data: [u8], mut out: Vec<ferry.turn.Item>) {
