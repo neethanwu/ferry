@@ -1,7 +1,7 @@
 /// `ferry`: continue one coding-agent conversation in another agent.
 Package {
     name: "ferry"
-    version: "0.1.0"
+    version: "0.1.1"
     src: "src"
     entry: "ferry.main"
     // `execve`, so the agent replaces ferry and owns the terminal; `chdir`, so it starts in the folder of
