@@ -23,7 +23,7 @@
 </p>
 
 <p align="center">
-  <a href="https://neethanwu.com/ferry">Website</a> · <a href="#install">Install</a> · <a href="#use">Use</a> · <a href="#what-ferry-does-to-your-files">Your files</a> · <a href="CONTRIBUTING.md">Contributing</a>
+  <a href="https://neethanwu.com/ferry">Website</a> · <a href="#install">Install</a> · <a href="#get-started">Get started</a> · <a href="#use">Use</a> · <a href="#what-ferry-does-to-your-files">Your files</a> · <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
 Talk to Claude Code, run `ferry codex`, and Codex opens with the conversation already there. Work in
@@ -64,6 +64,18 @@ go, and your conversations stay.
 
 Releases are built from their tag by [GitHub Actions](.github/workflows/ci.yml) and are not notarized by
 Apple. To build ferry yourself, see [CONTRIBUTING.md](CONTRIBUTING.md#build-and-test).
+
+## Get started
+
+1. Work in any of your agents as you always do. There is nothing to set up.
+2. To switch, open a terminal in the same folder and run `ferry codex`, or `ferry claude`, `ferry grok` or
+   `ferry agy`. That agent opens with the conversation in it.
+3. To go back, run `ferry claude`. It brings only what is new.
+
+Not sure which conversation or which agent? Run `ferry` and choose. `ferry status` shows what is where.
+
+Nothing moves by itself: ferry carries a conversation only when you run it. If you would rather have every
+conversation in every agent all the time, turn on the [background](#in-the-background) with `ferry on`.
 
 ## Use
 

@@ -149,13 +149,15 @@ pub fn draw(mut s: State, mut v: tui.View<ferry.pick.Msg>) {
                 .Agent { i } => {
                     let l = s.lines[i]
                     left = "  ${if l.on { "[x]" } else { "[ ]" }} ${ferry.title(l.agent)}"
+                    // Nothing goes there by itself while the background is off.
+                    dim = !s.on
                     if !l.installed { value = "not installed"; dim = true }
                     else if !l.on { value = "only conversations you take there"; dim = true }
                     else {
                         let w = earlier(l)
                         value = if w.len > 0 { "‹ $w ›" } else { "every conversation" }
                         let n = ferry.settings.count(s.talks, set, l.agent)
-                        if n > 0 { more = "$n to bring" }
+                        if s.on && n > 0 { more = "$n to bring" }
                     }
                 }
                 .Folders => { left = "Folders"; value = if s.chosen { "‹ only these ›" } else { "‹ all ›" } }
@@ -184,7 +186,7 @@ pub fn draw(mut s: State, mut v: tui.View<ferry.pick.Msg>) {
 /// What the row under the cursor does.
 fn help(s: State) -> str {
     match rows(s)[s.at] {
-        .Power => "Carries finished turns between the agents below, also after a restart.",
+        .Power => if s.on { "Carries finished turns between the agents below, also after a restart." } else { "Off: a conversation moves only when you take it, as with ferry codex." },
         .Agent { i } => {
             let l = s.lines[i]
             if !l.installed { "Install it first; ferry finds it by itself." }

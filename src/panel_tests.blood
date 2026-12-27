@@ -24,6 +24,13 @@ test "at first only agents in use are on" {
     assert s.lines[0].on && !s.lines[1].on && !s.lines[2].on
 }
 
+test "while the background is off nothing is said to be on its way" {
+    let s = sample([.Claude, .Codex])
+    assert std.text.contains(screen(mut s), "1 to bring")
+    press(mut s, ' ', 1)
+    assert settings(s).agents.len() == 2 && !std.text.contains(screen(mut s), "to bring") && std.text.contains(screen(mut s), "Off: a conversation moves only when you take it")
+}
+
 test "an agent is turned on with its earlier conversations" {
     let s = sample([.Claude, .Codex])
     assert std.text.contains(screen(mut s), "only conversations you take there") && std.text.contains(screen(mut s), "not installed")
