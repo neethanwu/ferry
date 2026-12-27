@@ -12,7 +12,9 @@ import hashlib
 import http.server
 import json
 import os
+import pty
 import re
+import select
 import socketserver
 import subprocess
 import sys
@@ -328,6 +330,55 @@ def still_open():
     return w.name
 
 
+def picked(w, keys, *args):
+    """Runs ferry in a terminal, sends `keys` once the list is up and returns its status and output."""
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.chdir(w.work)
+        os.execve(FERRY, [FERRY, *args], {**w.env, "TERM": "xterm-256color"})
+    out, sent, end = b"", False, time.time() + 20
+    while time.time() < end:
+        if select.select([fd], [], [], 0.1)[0]:
+            try:
+                got = os.read(fd, 65536)
+            except OSError:
+                break
+            if not got:
+                break
+            out += got
+        if not sent and b"enter continue" in out:
+            os.write(fd, keys)
+            sent = True
+    return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), out.decode(errors="replace")
+
+
+def choosing():
+    """With several conversations in the folder, the user picks; without a terminal the newest is taken."""
+    w = World("choosing from the list")
+    w.claude("SAY-older")
+    code, out = picked(w, b"", "codex", "--no-open")
+    assert code == 0 and "enter continue" not in out, "a single conversation needs no list"
+    w.claude("SAY-newer")
+    for keys, word in ((b"\r", "SAY-newer"), (b"\x1b[B\r", "SAY-older"), (b"old\r", "SAY-older")):
+        code, out = picked(w, keys, "codex", "--no-open")
+        assert code == 0, out
+        found = re.search(r"codex resume (\S+)", out).group(1)
+        [log] = [p for p in w.logs("codex") if found in p]
+        assert word in open(log).read(), f"{keys} opened the wrong conversation"
+    code, _ = picked(w, b"\x03", "codex", "--no-open")
+    assert code == 130, f"cancelling exited {code}"
+    b, _ = w.ferry("codex", "--no-open")
+    assert "SAY-newer" in open([p for p in w.logs("codex") if b in p][0]).read()
+    # Once a conversation went on in a copy, the original is no longer offered.
+    w.codex("SAY-more", b)
+    w.ferry("claude", "--no-open", "--session", b)
+    _, out = w.sh(FERRY, "status")[0:2]
+    assert "continued in a newer copy" in out and out.count("SAY-newer") == 3, out
+    _, out = picked(w, b"\x1b", "codex", "--no-open")
+    assert "2 conversations here" in out, out
+    return w.name
+
+
 def killed_halfway():
     """Ferry stopped between its two writes: the next run finishes the job without a trace."""
     w = World("killed halfway")
@@ -476,7 +527,7 @@ def nothing_there():
 
 def main():
     cases = [lambda: round_trip("claude", "codex"), lambda: round_trip("codex", "claude"), both_moved,
-             lambda: compacted("claude", "codex"), lambda: compacted("codex", "claude"), still_open, nothing_there, killed_halfway,
+             lambda: compacted("claude", "codex"), lambda: compacted("codex", "claude"), still_open, nothing_there, killed_halfway, choosing,
              lambda: serving("claude", "codex"), lambda: serving("codex", "claude"), serving_politely]
     failed = 0
     with ThreadPoolExecutor(6) as pool:

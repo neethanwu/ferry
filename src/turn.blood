@@ -75,6 +75,9 @@ pub fn shorten(s: str, max: u64) -> str {
     "${s[0..head]}\n[ferry: $cut bytes trimmed]\n${s[tail..s.len]}"
 }
 
+/// `s` cut to `max` columns on one line.
+pub fn shorten_line(s: str, max: u64) -> str { ui.tokens.fit(s, max, .Right) }
+
 const RECENT: u64 = 40
 const RECENT_MAX: u64 = 16_384
 const OLD_MAX: u64 = 1_024

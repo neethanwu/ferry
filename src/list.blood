@@ -1,0 +1,116 @@
+/// The conversations of one folder, as the user would tell them apart.
+namespace ferry.list
+
+pub struct Row {
+    from: ferry.Agent
+    session: ferry.Session
+    title: str
+    turns: u64
+    /// Turns the target agent does not have yet.
+    fresh: u64
+    /// The target agent already has a session for this conversation.
+    linked: bool
+    /// What was said last, on one line each.
+    user: str
+    agent: str
+    /// Only Ferry wrote here since the last switch, so the user knows this conversation from the
+    /// other agent.
+    mirror: bool
+}
+
+/// How many of an agent's newest sessions are looked at.
+const RECENT: u64 = 30
+
+pub fn sessions(a: ferry.Agent, cwd: str, max: u64) -> Vec<ferry.Session> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    match a { .Claude => ferry.claude.sessions(cwd)?, .Codex => ferry.codex.sessions(cwd, max)? }
+}
+
+/// Conversations that can be carried to `to`, newest first. Those the user last saw in `to` itself
+/// are left out unless there are no others.
+pub fn rows(to: ferry.Agent, cwd: str) -> Vec<Row>
+    needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let from = ferry.other(to)
+    let ledger = ferry.link.load()?
+    let names = titles(from)
+    let all: Vec<Row> = Vec.new()
+    let found = sessions(from, cwd, RECENT)?
+    for i in 0..std.num.min(found.len(), RECENT) {
+        if row(from, to, found[i], ledger, names)? is .Some(r) { all.push(r) }
+    }
+    let own: Vec<Row> = Vec.new()
+    for r in all { if !r.mirror { own.push(r.clone()) } }
+    if own.len() > 0 { own } else { all }
+}
+
+pub fn titles(a: ferry.Agent) -> std.Map<str, str> needs { std.sys.Fs, std.sys.Env } {
+    match a { .Claude => std.Map.new(), .Codex => ferry.codex.titles() }
+}
+
+fn row(from: ferry.Agent, to: ferry.Agent, s: ferry.Session, ledger: ferry.link.Ledger, names: std.Map<str, str>) -> Option<Row>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let items = ferry.carry.read(from, s.path, 0, "")?.items
+    // An agent that was opened and closed again leaves a log without a conversation.
+    if items.len() == 0 { return .None }
+    let r = Row {
+        from, session: s.clone(), title: title(from, s, items, names)?,
+        turns: ferry.carry.count(items), fresh: 0, linked: false, user: "", agent: "", mirror: false,
+    }
+    r.fresh = r.turns
+    for it in items {
+        match it.part {
+            .User { text } => { r.user = text.clone(); r.agent = "" }
+            .Agent { text } => { r.agent = text.clone() }
+            _ => {}
+        }
+    }
+    r.user = line(r.user)
+    r.agent = line(r.agent)
+    if ferry.carry.known(ledger, from, s.id) is .Some(k) {
+        let link = ledger.links[k]
+        let mine = ferry.carry.side(link, from)
+        let new = ferry.carry.read(from, s.path, mine.offset, mine.tip)?
+        let same = new.items.len() == 0 && !new.rewound
+        // The conversation went on in a copy of this session.
+        if same && ferry.carry.moved_on(ledger, k, from) { return .None }
+        r.linked = true
+        r.fresh = ferry.carry.count(new.items)
+        r.mirror = same && !link.told && mine.fed
+    }
+    .Some(r)
+}
+
+/// The session's own title, else the first thing the user said.
+pub fn title(a: ferry.Agent, s: ferry.Session, items: Vec<ferry.turn.Item>, names: std.Map<str, str>) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let own = match a { .Claude => ferry.claude.title_of(s.path)?, .Codex => names.lookup_str(s.id) ?? "" }
+    if own.len > 0 { return line(own) }
+    for it in items {
+        if it.part is .User { text } {
+            let l = line(text)
+            if l.len > 0 { return l }
+        }
+    }
+    "Untitled"
+}
+
+/// `s` as one short line that is safe to print: log text can hold terminal commands.
+pub fn line(s: str) -> str {
+    let head = terminal.sanitize(s[0..std.text.floor_char_boundary(s, std.num.min(s.len, 600))].clone())
+    let out: str = ""
+    for w in std.text.split_whitespace(head) {
+        if out.len > 0 { out.push(" ") }
+        out.push(w)
+    }
+    out
+}
+
+/// `when` as people say it.
+pub fn age(when: i64, now: i64) -> str {
+    let s = (now - when) / 1_000_000_000
+    if s < 60 { "just now" }
+    else if s < 3_600 { "${s / 60}m ago" }
+    else if s < 86_400 { "${s / 3_600}h ago" }
+    else if s < 172_800 { "yesterday" }
+    else if s < 5_184_000 { "${s / 86_400}d ago" }
+    else { "${s / 2_592_000}mo ago" }
+}

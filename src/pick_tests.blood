@@ -1,0 +1,76 @@
+namespace ferry.pick
+
+fn row(title: str, turns: u64, fresh: u64, linked: bool, age_s: i64) -> ferry.list.Row {
+    ferry.list.Row {
+        from: .Claude, session: ferry.Session { id: title.clone(), path: "", modified: 10_000_000_000_000_000 - age_s * 1_000_000_000 },
+        title: title.clone(), turns, fresh, linked, user: "please $title", agent: "", mirror: false,
+    }
+}
+
+fn sample() -> State {
+    state(.Codex, [row("Fix the login bug", 2, 2, false, 120), row("Add dark mode", 5, 1, true, 4_000), row("Slow build", 1, 0, true, 100_000)], 10_000_000_000_000_000)
+}
+
+fn press(mut s: State, code: u32) -> tui.Action { key(mut s, .Key { code, mods: 0, kind: terminal.KEY_PRESS }, b"") }
+fn typing(mut s: State, text: str) { for i in 0..text.len { press(mut s, std.text.byte(text, i).to_u32()) } }
+
+fn screen(mut s: State, cols: u16, rows: u16) -> str {
+    let app = tui.TestApp.new<Msg>(cols, rows)
+    app.draw { mut v => draw(mut s, mut v) }
+    app.text()
+}
+
+test "the newest conversation is chosen by Enter alone" {
+    let s = sample()
+    assert press(mut s, terminal.KEY_ENTER) is .Quit
+    assert s.chosen == .Some(0)
+}
+
+test "the arrows move and wrap" {
+    let s = sample()
+    press(mut s, terminal.KEY_UP)
+    assert s.at == 2
+    press(mut s, terminal.KEY_DOWN)
+    press(mut s, terminal.KEY_DOWN)
+    assert s.at == 1
+}
+
+test "typing narrows the list and Enter takes what is left" {
+    let s = sample()
+    press(mut s, terminal.KEY_DOWN)
+    typing(mut s, "BUILD slow")
+    assert s.hits.len() == 1
+    press(mut s, terminal.KEY_ENTER)
+    assert s.chosen == .Some(2)
+}
+
+test "Enter does nothing when nothing matches, Escape clears, then cancels" {
+    let s = sample()
+    typing(mut s, "zebra")
+    assert press(mut s, terminal.KEY_ENTER) is .None
+    assert std.text.contains(screen(mut s, 80, 12), "Nothing matches")
+    assert press(mut s, terminal.KEY_ESCAPE) is .Redraw
+    assert s.hits.len() == 3
+    assert press(mut s, terminal.KEY_ESCAPE) is .Quit
+    assert s.chosen is .None
+}
+
+test "a row says when, and what Enter would carry" {
+    let s = sample()
+    let first = screen(mut s, 80, 12)
+    for want in ["Continue in Codex", "Fix the login bug", "2m ago", "yesterday", "2 turns, new to Codex"] { assert std.text.contains(first, want) }
+    press(mut s, terminal.KEY_DOWN)
+    assert std.text.contains(screen(mut s, 80, 12), "5 turns, 1 not in Codex yet")
+    press(mut s, terminal.KEY_DOWN)
+    assert std.text.contains(screen(mut s, 80, 12), "1 turn, all in Codex already")
+}
+
+test "the row under the cursor stays in view in a small window" {
+    let rows: Vec<ferry.list.Row> = Vec.new()
+    for i in 0..30 { rows.push(row("Talk $i.", 1, 1, false, 60)) }
+    let s = state(.Codex, rows, 10_000_000_000_000_000)
+    for _ in 0..20 { press(mut s, terminal.KEY_DOWN) }
+    assert std.text.contains(screen(mut s, 80, 17), "Talk 20.")
+    assert std.text.contains(screen(mut s, 40, 12), "Talk 20.")
+    assert std.text.contains(screen(mut s, 30, 10), "Talk 20.")
+}

@@ -4,8 +4,10 @@ Package {
     version: "0.1.0"
     src: "src"
     entry: "ferry.main"
-    // `execve`, so the agent replaces ferry and owns the terminal.
+    // `execve`, so the agent replaces ferry and owns the terminal; and the terminal calls of `tui`.
     ffi: Ffi {}
+    deps: [Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }]
+    grants: [Grant { via: ["tui", "terminal"], caps: [.Env], allow_ffi: true }]
     toolchain: "0.0.24"
     caps: [.Fs, .Env, .Stdio, .Process, .Clock, .Random]
 }

@@ -83,6 +83,28 @@ pub fn about(path: str) -> Option<ferry.About> needs { std.sys.Fs } fails { std.
     .None
 }
 
+/// How far from the end titles are looked for. Claude Code writes them again as the log grows.
+const TITLE_REACH: u64 = 262_144
+
+/// The session's title: the user's own, else the one Claude Code came up with, else empty.
+pub fn title_of(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    let buf = ferry.tail.slice(fd, if size > TITLE_REACH { size - TITLE_REACH } else { 0 }, TITLE_REACH)?
+    let v = buf.view_of()
+    for (kind, field) in [("custom-title", "customTitle"), ("ai-title", "aiTitle")] {
+        let hit = std.bytes.rfind(v, std.bytes.of_str("{\"type\":\"$kind\"")) ?? continue
+        let end = std.num.min(std.bytes.find_byte(v, hit, v.len(), '\n'), v.len())
+        let title: str = try { std.json.Cursor.new(v[hit..end]).str_or(field, "")? } catch { std.json.Bad => "" }
+        if title.len > 0 { return title }
+    }
+    ""
+}
+
+/// The record that names session `id` in Claude Code's own list.
+pub fn titled(id: str, title: str) -> str { "{\"type\":\"ai-title\",\"aiTitle\":${ferry.turn.quoted(title)},\"sessionId\":\"$id\"}\n" }
+
 /// One line of the log, reduced to what choosing the live path needs.
 struct Rec {
     offset: u64

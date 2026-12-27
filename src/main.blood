@@ -8,10 +8,10 @@ usage:
   ferry codex  [options] [-- ARGS]   carry this folder's Claude Code conversation to Codex and open it
   ferry claude [options] [-- ARGS]   carry this folder's Codex conversation to Claude Code and open it
   ferry serve [--scripts]            keep every folder's conversations in line in the background
-  ferry status                       list this folder's sessions and how they are linked
+  ferry status                       list this folder's conversations and where they are
 
 options:
-  --session ID   carry this session instead of the newest one
+  --session ID   carry this session instead of choosing from a list
   --no-open      prepare the session and print the command to open it
   --scripts      also carry sessions started by claude -p and codex exec
   --help, --version
@@ -58,60 +58,48 @@ fn options(a: Vec<str>) -> Options fails { Stop } {
     o
 }
 
-fn sessions(a: Agent, cwd: str, max: u64) -> Vec<Session> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
-    match a { .Claude => ferry.claude.sessions(cwd)?, .Codex => ferry.codex.sessions(cwd, max)? }
+/// The session to carry: the one asked for, the only one, or the one the user picks. Without a
+/// terminal to ask in, the newest. `.None` when the user cancelled.
+fn choose(to: Agent, cwd: str, pick: str) -> Option<Session>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } fails { std.sys.IoError, std.Malformed, std.json.Bad, Stop } {
+    let from = other(to)
+    if pick.len > 0 {
+        for s in ferry.list.sessions(from, cwd, 10_000)? { if s.id == pick { return .Some(s.clone()) } }
+        fail Stop { why: "no ${title(from)} session $pick in $cwd", on: "" }
+    }
+    let rows = ferry.list.rows(to, cwd)?
+    if rows.len() == 0 { fail Stop { why: "no ${title(from)} session with a conversation in $cwd", on: "" } }
+    if rows.len() == 1 || !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { return .Some(rows[0].session.clone()) }
+    match ferry.pick.run(to, rows)? { .Some(i) => .Some(rows[i].session.clone()), .None => .None }
 }
 
-/// How many of the newest sessions are looked at for one with a conversation.
-const RECENT: u64 = 20
+/// Sessions of each agent that `ferry status` lists.
+const LISTED: u64 = 5
 
-/// The session to carry: the one asked for, or the conversation the user last had with `from` here.
-fn choose(from: Agent, cwd: str, pick: str) -> Session
-    needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad, Stop } {
-    let found = sessions(from, cwd, if pick.len > 0 { 10_000 } else { RECENT })?
-    let ledger = ferry.link.load()?
-    let spare: Option<u64> = .None
-    for i in 0..found.len() {
-        if pick.len > 0 {
-            if found[i].id == pick { return found[i].clone() }
-            continue
-        }
-        // An agent that was opened and closed again leaves a newer log without a conversation.
-        if ferry.carry.read(from, found[i].path, 0, "")?.items.len() == 0 { continue }
-        if ferry.carry.known(ledger, from, found[i].id) is .Some(k) {
-            let l = ledger.links[k]
-            let s = ferry.carry.side(l, from)
-            // Newest only because `ferry serve` wrote to it: the user has not been there.
-            if !l.told && s.fed && ferry.tail.size_of(s.path)? == s.offset {
-                if spare is .None { spare = .Some(i) }
-                continue
-            }
-        }
-        return found[i].clone()
-    }
-    match spare {
-        .Some(i) => found[i].clone(),
-        .None => fail Stop { why: if pick.len > 0 { "no ${title(from)} session $pick in $cwd" } else { "no ${title(from)} session with a conversation in $cwd" }, on: "" },
-    }
-}
-
-fn status(cwd: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+fn status(cwd: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let ledger = ferry.link.load()?
     for a in [Agent.Claude, Agent.Codex] {
-        let list = sessions(a, cwd, 5)?
+        let names = ferry.list.titles(a)
         std.sys.Stdio.write_out("${title(a)}\n")?
-        if list.len() == 0 { std.sys.Stdio.write_out("  no sessions in this folder\n")? }
-        for i in 0..std.num.min(list.len(), 5) {
-            let s = list[i]
-            let line = "  ${s.id}  ${std.time.format_rfc3339(std.time.Timestamp { ns: s.modified - s.modified % 1_000_000_000 })}"
+        let n: u64 = 0
+        for s in ferry.list.sessions(a, cwd, LISTED * 4)? {
+            if n == LISTED { break }
+            let items = ferry.carry.read(a, s.path, 0, "")?.items
+            if items.len() == 0 { continue }
+            n += 1
+            std.sys.Stdio.write_out("  ${ferry.turn.shorten_line(ferry.list.title(a, s, items, names)?, 70)}\n")?
+            let line = "    ${s.id}  ${ferry.list.age(s.modified, std.time.wall_ns())}, ${ferry.carry.turns(items)}"
             if ferry.carry.known(ledger, a, s.id) is .Some(k) {
                 let mine = ferry.carry.side(ledger.links[k], a)
-                let n = ferry.carry.read(a, s.path, mine.offset, mine.tip)?.items
-                line.push("  linked to ${title(other(a))} ${ferry.carry.side(ledger.links[k], other(a)).id}")
-                line.push(if n.len() == 0 { ", up to date" } else { ", ${ferry.carry.turns(n)} not carried yet" })
+                let new = ferry.carry.read(a, s.path, mine.offset, mine.tip)?.items
+                let there = title(other(a))
+                line.push(if new.len() > 0 { ", ${ferry.carry.count(new)} not in $there yet" }
+                    else if ferry.carry.moved_on(ledger, k, a) { ", continued in a newer copy" }
+                    else { ", all in $there" })
             }
             std.sys.Stdio.write_out("$line\n")?
         }
+        if n == 0 { std.sys.Stdio.write_out("  no conversations in this folder\n")? }
     }
 }
 
@@ -140,7 +128,7 @@ fn serve(a: Vec<str>) -> u8
 }
 
 fn run(a: Vec<str>) -> u8
-    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.ProcSys, std.sys.Random, std.sys.Clock }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.ProcSys, std.sys.Random, std.sys.Clock, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys }
     fails { std.sys.IoError, std.os.Errno, std.Malformed, std.json.Bad, Stop } {
     let verb: str = if a.len() == 0 { "--help" } else { a[0].clone() }
     if verb == "--help" || verb == "-h" || verb == "help" { std.sys.Stdio.write_out(USAGE)?; return 0 }
@@ -152,8 +140,9 @@ fn run(a: Vec<str>) -> u8
     let o = options(a)?
     let program = if o.open { find_program(verb)? } else { "" }
     std.sys.Fs.make_dir_all(ferry.link.dir())?
+    let source = choose(to, cwd, o.session)? ?? return 130
     // One switch at a time: two would both read the ledger before either wrote it.
-    let done = std.sys.Fs.with_lock("${ferry.link.dir()}/lock", .Exclusive, || ferry.carry.carry(other(to), cwd, choose(other(to), cwd, o.session)?, true)?)?
+    let done = std.sys.Fs.with_lock("${ferry.link.dir()}/lock", .Exclusive, || ferry.carry.carry(other(to), cwd, source, true)?)?
     std.sys.Stdio.write_out("${done.said}\n")?
     if done.note.len > 0 { std.sys.Stdio.write_out("${done.note}\n")? }
     let argv: Vec<str> = if to is .Codex { ["codex", "resume", done.id] } else { ["claude", "--resume", done.id] }
@@ -167,7 +156,7 @@ fn run(a: Vec<str>) -> u8
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.ProcSys, std.sys.Random, std.sys.Clock } {
-    let why = try { return run(std.os.args())? } catch {
+    let why = try { return provide { std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } { run(std.os.args())? } } catch {
         Stop { why, .. } => why,
         std.sys.IoError { path, kind } => "$path: $kind",
         std.json.Bad => "~/.ferry/links.json is damaged; move it away to start over",

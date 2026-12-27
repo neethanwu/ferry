@@ -26,8 +26,27 @@ ferry serve  [--scripts]
 ferry status
 ```
 
-Ferry takes the newest conversation in the current folder unless you name one. Close the session in
-the agent you are switching to; the one you are leaving can stay open.
+If the current folder has one conversation, Ferry opens it. If it has several, you choose:
+
+```
+ Continue in Codex                                               3 conversations here
+ / type to search
+
+ ▌ Fix the login redirect bug                                                  2m ago
+   Add dark mode to settings                                                   1h ago
+   Why is the build so slow                                                 yesterday
+
+   You           now also handle the logout case
+   Claude Code   Done. Both keep the query string, and I added two tests.
+   2 turns, new to Codex
+
+   ↑↓ choose   enter continue   esc cancel
+```
+
+The newest is selected, so Enter alone is usually enough. `--session ID` skips the list, and `ferry
+status` shows the IDs. Without a terminal, as in a script, Ferry takes the newest.
+
+Close the session in the agent you are switching to; the one you are leaving can stay open.
 
 ### In the background
 
@@ -58,7 +77,7 @@ Not carried: images and attached files, reasoning, and sub-agent transcripts.
 ## What Ferry does to your files
 
 - Sessions you started are only read. The first time a conversation comes back to its original agent,
-  Ferry continues it in a copy.
+  Ferry continues it in a copy. In Claude Code's list the copy is titled "Continued: ...".
 - Ferry adds to sessions it created, and only at the end.
 - If both sides got new turns since the last switch, nothing is merged. The one you are leaving
   continues in a new session and the other stays as it was.

@@ -1,0 +1,171 @@
+/// The list shown when a folder has more than one conversation. It is drawn under the prompt and
+/// erased afterwards, so the terminal keeps its history.
+namespace ferry.pick
+
+/// Rows of conversations shown at once.
+const SHOWN: u64 = 8
+/// Every line that is not a conversation: heading, search, preview, keys and the gaps between.
+const AROUND: u64 = 9
+
+/// Nothing in the list is a control of its own: every key goes to `key`.
+@derive(Copy)
+pub enum Msg { Never }
+
+pub struct State {
+    to: ferry.Agent
+    rows: Vec<ferry.list.Row>
+    now: i64
+    search: tui.TextInputState
+    /// Rows that match the search, by index.
+    hits: Vec<u64>
+    /// Position in `hits`.
+    at: u64
+    top: u64
+    chosen: Option<u64>
+}
+
+pub fn state(to: ferry.Agent, rows: Vec<ferry.list.Row>, now: i64) -> State {
+    let s = State { to, rows: rows.clone(), now, search: tui.TextInputState.single_line(), hits: Vec.new(), at: 0, top: 0, chosen: .None }
+    filter(mut s)
+    s
+}
+
+/// Keeps the newest first order: what the user is looking for is nearly always recent.
+fn filter(mut s: State) {
+    let q = std.text.trim(s.search.text()).clone()
+    s.hits = Vec.new()
+    for i in 0..s.rows.len() {
+        let r = s.rows[i]
+        if q.len == 0 || matches(q, "${r.title} ${r.user} ${r.agent}") { s.hits.push(i) }
+    }
+    s.at = 0
+    s.top = 0
+}
+
+/// Every word has to appear, in any order and either case.
+fn matches(q: str, text: str) -> bool {
+    let hay = text.lower()
+    for w in std.text.split_whitespace(q.lower()) { if !std.text.contains(hay, w) { return false } }
+    true
+}
+
+fn move_to(mut s: State, at: u64) {
+    if s.hits.len() == 0 { return }
+    s.at = std.num.min(at, s.hits.len() - 1)
+}
+
+pub fn key(mut s: State, ev: terminal.Event, rx: [u8]) -> tui.Action {
+    match ev {
+        .Paste { span } => {
+            let text = std.text.from_utf8_slice(rx[span.off.to_u64()..span.off.to_u64() + span.len.to_u64()]) catch { std.Malformed { .. } => return .None }
+            s.search.paste(text)
+            filter(mut s)
+            .Redraw
+        }
+        .Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE { return .None }
+            let ctrl = mods & terminal.MOD_CTRL != 0
+            if code == terminal.KEY_UP || (ctrl && (code == 'p' || code == 'k')) {
+                // Wraps, so the oldest is one key away.
+                if s.hits.len() > 0 { s.at = if s.at == 0 { s.hits.len() - 1 } else { s.at - 1 } }
+                return .Redraw
+            }
+            if code == terminal.KEY_DOWN || (ctrl && (code == 'n' || code == 'j')) {
+                if s.hits.len() > 0 { s.at = (s.at + 1) % s.hits.len() }
+                return .Redraw
+            }
+            if code == terminal.KEY_PAGE_UP { move_to(mut s, if s.at > SHOWN { s.at - SHOWN } else { 0 }); return .Redraw }
+            if code == terminal.KEY_PAGE_DOWN { move_to(mut s, s.at + SHOWN); return .Redraw }
+            if code == terminal.KEY_ENTER {
+                if s.hits.len() == 0 { return .None }
+                s.chosen = .Some(s.hits[s.at])
+                return .Quit
+            }
+            if code == terminal.KEY_ESCAPE {
+                if s.search.is_empty() { return .Quit }
+                s.search.clear()
+                filter(mut s)
+                return .Redraw
+            }
+            if ctrl && code == 'c' { return .Quit }
+            match s.search.handle_key(tui.KeyEvent { code, mods, kind }) {
+                .Changed => { filter(mut s); .Redraw }
+                _ => .Redraw,
+            }
+        }
+        _ => .None,
+    }
+}
+
+/// What will happen on Enter, for the row under the cursor.
+fn outcome(r: ferry.list.Row, to: ferry.Agent) -> str {
+    let n = if r.turns == 1 { "1 turn" } else { "${r.turns} turns" }
+    if !r.linked { "$n, new to ${ferry.title(to)}" }
+    else if r.fresh == 0 { "$n, all in ${ferry.title(to)} already" }
+    else { "$n, ${r.fresh} not in ${ferry.title(to)} yet" }
+}
+
+pub fn draw(mut s: State, mut v: tui.View<Msg>) {
+    let t = v.theme()
+    let shown = std.num.min(SHOWN, std.num.max(v.height().to_u64(), AROUND + 1) - AROUND)
+    if s.at < s.top { s.top = s.at }
+    if s.at >= s.top + shown { s.top = s.at + 1 - shown }
+    v.col(tui.Box { width: .Fill, height: .Fill, padding: tui.Insets.x(1) }) { mut v =>
+        v.row(tui.Box { width: .Fill, gap: 2 }) { mut v =>
+            v.text("Continue in ${ferry.title(s.to)}", .{ bold: true, width: .Fill })
+            v.text(if s.hits.len() == s.rows.len() { "${s.rows.len()} conversations here" } else { "${s.hits.len()} of ${s.rows.len()}" }, .{ foreground: t.quiet.foreground })
+        }
+        v.row(tui.Box { width: .Fill, gap: 1 }) { mut v =>
+            v.text("/", .{ foreground: t.quiet.foreground })
+            tui.text_input(mut v, "search", mut s.search, "type to search", .{ placeholder_color: t.faint.foreground })
+        }
+        v.text("")
+        v.col(tui.Box { width: .Fill, height: tui.Sizing.fixed(std.num.min(shown, s.rows.len()).to_u16()) }) { mut v =>
+            if s.hits.len() == 0 { v.text("  Nothing matches. Esc clears the search.", .{ foreground: t.quiet.foreground }) }
+            for i in s.top..std.num.min(s.top + shown, s.hits.len()) {
+                let r = s.rows[s.hits[i]]
+                let here = i == s.at
+                v.row(tui.Box { width: .Fill, gap: 2, background: if here { t.selected } else { tui.Color {} }, padding: tui.Insets { right: 1 } }) { mut v =>
+                    v.text(if here { "▌ ${r.title}" } else { "  ${r.title}" }, .{ width: .Fill, bold: here, foreground: if here { t.title.foreground } else { t.text.foreground } })
+                    v.text(ferry.list.age(r.session.modified, s.now), .{ foreground: t.quiet.foreground })
+                }
+            }
+        }
+        v.text("")
+        if s.hits.len() > 0 {
+            let r = s.rows[s.hits[s.at]]
+            quote(mut v, "You", r.user)
+            quote(mut v, ferry.title(r.from), if r.agent.len > 0 { r.agent } else { "(no reply yet)" })
+            v.text("  ${outcome(r, s.to)}", .{ foreground: if r.linked && r.fresh == 0 { t.quiet.foreground } else { t.link.foreground } })
+        } else { v.text(""); v.text(""); v.text("") }
+        v.text("")
+        v.text("  ↑↓ choose   enter continue   esc cancel", .{ foreground: t.faint.foreground })
+    }
+}
+
+fn quote(mut v: tui.View<Msg>, who: str, text: str) {
+    let t = v.theme()
+    v.row(tui.Box { width: .Fill, gap: 1 }) { mut v =>
+        v.text("  $who", .{ width: tui.Sizing.fixed(15), foreground: t.quiet.foreground })
+        v.text(text, .{ width: .Fill, foreground: t.quiet.foreground })
+    }
+}
+
+/// Lets the user pick a row. `.None` when they cancelled.
+pub fn run(to: ferry.Agent, rows: Vec<ferry.list.Row>) -> Option<u64>
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } fails { std.sys.IoError } {
+    let s = state(to, rows, std.time.wall_ns())
+    let height = (AROUND + std.num.min(SHOWN, rows.len())).to_u16()
+    let config = tui.RunConfig { alt_screen: false, inline_rows: height, mouse: false }
+    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    // Drawn on the terminal's own background, light or dark.
+    rt.set_ground_follow(true)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<Msg>(1)
+    defer std.sync.Channel.release(inbox)
+    tui.run(mut rt, mut s, config, wake, inbox, { mut s, mut v => draw(mut s, mut v) }, { mut _s, move _m => tui.Action.None }, { mut s, ev, rx => key(mut s, ev, rx) })
+    // The cursor is left just below the list; go back up and clear it.
+    std.sys.Stdio.write_out("\u{1b}[${rt.rows}A\r\u{1b}[J")?
+    s.chosen
+}

@@ -23,21 +23,28 @@ pub fn known(l: ferry.link.Ledger, a: ferry.Agent, id: str) -> Option<u64> {
     .None
 }
 
+/// Whether the session link `k` names on side `a` was replaced by a copy: a newer link pairs the
+/// same session of the other agent with another one.
+pub fn moved_on(l: ferry.link.Ledger, k: u64, a: ferry.Agent) -> bool {
+    let b = ferry.other(a)
+    for i in k + 1..l.links.len() {
+        if side(l.links[i], b).id == side(l.links[k], b).id && side(l.links[i], a).id != side(l.links[k], a).id { return true }
+    }
+    false
+}
+
 /// Most conversation text carried at once, about 150k tokens.
 const BUDGET: u64 = 600_000
 
 /// What the next agent should know that the conversation does not say. The state of the working tree
-/// is left out of a background carry: it would be old by the time anyone reads it.
-fn note(from: ferry.Agent, cwd: str, before: str, source: str, dropped: u64, by_hand: bool) -> str needs { std.sys.Process } {
+/// (`git`) is empty in a background carry: it would be old by the time anyone reads it.
+fn note(from: ferry.Agent, git: str, source: str, dropped: u64, by_hand: bool) -> str {
     let out = if by_hand { "[ferry] The turns above were carried over from ${ferry.title(from)}." }
         else { "[ferry] This session is kept in line with one in ${ferry.title(from)}, so turns above and below may come from there." }
     out.push(" Tool calls in them used that agent's tools; use your own. The files may have changed since, so check before relying on earlier output.")
     if dropped > 0 { out.push("\nThe oldest $dropped messages and tool calls were left out to fit.") }
     out.push("\nFull original log: $source")
-    if by_hand {
-        let g = ferry.git.describe(cwd, before)
-        if g.len > 0 { out.push("\n$g") }
-    }
+    if git.len > 0 { out.push("\n$git") }
     out
 }
 
@@ -53,8 +60,9 @@ fn now() -> str needs { std.sys.Clock } {
 /// A session that is not on disk yet.
 struct Draft { side: ferry.link.Side, bytes: std.bytes.Bytes }
 
-/// A new session for `to` holding `items`.
-fn create(to: ferry.Agent, cwd: str, items: Vec<ferry.turn.Item>, text: str) -> Draft
+/// A new session for `to` holding `items`. Codex keeps titles outside its sessions, so only Claude
+/// Code gets one.
+fn create(to: ferry.Agent, cwd: str, title: str, items: Vec<ferry.turn.Item>, text: str) -> Draft
     needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
     let at = now()
     match to {
@@ -62,6 +70,7 @@ fn create(to: ferry.Agent, cwd: str, items: Vec<ferry.turn.Item>, text: str) -> 
             let id = std.Uuid.v4()?.text()
             let out = std.bytes.Bytes.new()
             let tip = ferry.claude.write(cwd, id, "", items, text, at, mut out)?
+            out.push_str(ferry.claude.titled(id, title))
             let path = ferry.claude.path_of(cwd, id)
             Draft { side: ferry.link.Side { id, path, offset: out.len(), tip, ours: true, fed: true }, bytes: move out }
         }
@@ -76,7 +85,7 @@ fn create(to: ferry.Agent, cwd: str, items: Vec<ferry.turn.Item>, text: str) -> 
 }
 
 /// A copy of the first `size` bytes of a session Ferry did not create, with `items` added, so the
-/// original is never written to.
+/// original is never written to. Claude Code then lists both, so the copy is told apart by its title.
 fn adopt(a: ferry.Agent, cwd: str, s: ferry.link.Side, size: u64, items: Vec<ferry.turn.Item>, text: str) -> Draft
     needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.os.Errno } {
     let at = now()
@@ -85,6 +94,9 @@ fn adopt(a: ferry.Agent, cwd: str, s: ferry.link.Side, size: u64, items: Vec<fer
             let id = std.Uuid.v4()?.text()
             let out = ferry.claude.copy(s.path, size, s.id, id)?
             let tip = ferry.claude.write(cwd, id, ferry.claude.leaf_of(out.view_of()), items, text, at, mut out)?
+            let whole = ferry.claude.read(s.path, 0, "")?.items
+            let title = ferry.list.title(a, ferry.Session { id: s.id.clone(), path: s.path.clone(), modified: 0 }, whole, std.Map.new())?
+            out.push_str(ferry.claude.titled(id, "Continued: ${ferry.turn.shorten_line(title, 100)}"))
             let path = ferry.claude.path_of(cwd, id)
             Draft { side: ferry.link.Side { id, path, offset: out.len(), tip, ours: true, fed: true }, bytes: move out }
         }
@@ -135,6 +147,7 @@ pub struct Done {
     id: str
     /// One line for the user.
     said: str
+    /// What the agent is told about the working tree.
     note: str
     /// Whether any conversation was carried.
     moved: bool
@@ -153,6 +166,7 @@ pub fn carry(from: ferry.Agent, cwd: str, source: ferry.Session, by_hand: bool) 
     let before: str = ""
     let ours = false
     let forked = false
+    let git = ""
     if known(ledger, from, source.id) is .Some(k) {
         let link = ledger.links[k]
         let mine = side(link, from)
@@ -178,22 +192,23 @@ pub fn carry(from: ferry.Agent, cwd: str, source: ferry.Session, by_hand: bool) 
                 return idle(from, cwd, ledger, k, by_hand)?
             }
             if same == moved.items.len() && !rewound {
+                git = if by_hand { ferry.git.describe(cwd, before) } else { "" }
                 let left = rest(new.items, same)
                 let skip = ferry.turn.fit(left, BUDGET)
                 let fresh = ferry.turn.trim(rest(left, skip))
                 let head = if by_hand { ferry.git.head(cwd) } else { link.head.clone() }
                 if theirs.ours {
                     if is_open(to, theirs.id)? { fail busy }
-                    let text = if by_hand || skip > 0 { note(from, cwd, before, source.path, skip, by_hand) } else { "" }
+                    let text = if by_hand || skip > 0 { note(from, git, source.path, skip, by_hand) } else { "" }
                     let now = extend(to, cwd, theirs, size, fresh, text)? ?? fail busy
                     ledger.links[k] = join(cwd, from, mine_now, now, head, by_hand)
                     ferry.link.save(ledger)?
-                    return Done { id: now.id.clone(), said: "Added ${turns(fresh)} from ${ferry.title(from)} to the ${ferry.title(to)} session.", note: text, moved: true }
+                    return Done { id: now.id.clone(), said: "Added ${turns(fresh)} from ${ferry.title(from)} to the ${ferry.title(to)} session.", note: git, moved: true }
                 }
-                let text = note(from, cwd, before, source.path, skip, by_hand)
+                let text = note(from, git, source.path, skip, by_hand)
                 let draft = adopt(to, cwd, theirs, moved.end, fresh, text)?
                 publish(mut ledger, join(cwd, from, mine_now, draft.side, head, by_hand), draft)?
-                return Done { id: draft.side.id.clone(), said: "Added ${turns(fresh)} from ${ferry.title(from)} to a copy of the ${ferry.title(to)} session.", note: text, moved: true }
+                return Done { id: draft.side.id.clone(), said: "Added ${turns(fresh)} from ${ferry.title(from)} to a copy of the ${ferry.title(to)} session.", note: git, moved: true }
             }
             forked = true
         }
@@ -202,14 +217,16 @@ pub fn carry(from: ferry.Agent, cwd: str, source: ferry.Session, by_hand: bool) 
     let all = read(from, source.path, 0, "")?
     if all.items.len() == 0 { fail ferry.Stop { why: "the ${ferry.title(from)} session ${source.id} has no conversation yet", on: "" } }
     let skip = ferry.turn.fit(all.items, BUDGET)
-    let text = note(from, cwd, before, source.path, skip, by_hand)
+    git = if by_hand { ferry.git.describe(cwd, before) } else { "" }
+    let text = note(from, git, source.path, skip, by_hand)
     let items = ferry.turn.trim(rest(all.items, skip))
-    let draft = create(to, cwd, items, text)?
+    let title = ferry.turn.shorten_line(ferry.list.title(from, source, all.items, ferry.list.titles(from))?, 100)
+    let draft = create(to, cwd, title, items, text)?
     let mine = ferry.link.Side { id: source.id.clone(), path: source.path.clone(), offset: all.end, tip: all.tip.clone(), ours, fed: false }
     publish(mut ledger, join(cwd, from, mine, draft.side, ferry.git.head(cwd), by_hand), draft)?
     let how = if forked { "Both sides had new turns, so the ${ferry.title(from)} one continues in a new ${ferry.title(to)} session; the earlier one is unchanged." }
         else { "Carried ${turns(items)} from ${ferry.title(from)} to a new ${ferry.title(to)} session." }
-    Done { id: draft.side.id.clone(), said: how, note: text, moved: true }
+    Done { id: draft.side.id.clone(), said: how, note: git, moved: true }
 }
 
 /// Nothing to carry. When `ferry serve` made the last carry, a user who switches now is owed the
@@ -228,7 +245,7 @@ fn idle(from: ferry.Agent, cwd: str, ledger: ferry.link.Ledger, k: u64, by_hand:
         let text = "[ferry] The user switched here from ${ferry.title(from)}.\n$git"
         if extend(to, cwd, theirs, size, Vec.new(), text)? is .Some(s) {
             theirs = s
-            done.note = text
+            done.note = git
         }
     }
     let copy = ledger.clone()
@@ -252,9 +269,14 @@ fn rest(items: Vec<ferry.turn.Item>, skip: u64) -> Vec<ferry.turn.Item> {
     out
 }
 
-pub fn turns(items: Vec<ferry.turn.Item>) -> str {
+pub fn count(items: Vec<ferry.turn.Item>) -> u64 {
     let n: u64 = 0
     for it in items { if it.part is .User { .. } { n += 1 } }
+    n
+}
+
+pub fn turns(items: Vec<ferry.turn.Item>) -> str {
+    let n = count(items)
     if n == 1 { "1 turn" } else { "$n turns" }
 }
 

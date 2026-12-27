@@ -1,0 +1,14 @@
+namespace ferry.list
+
+test "log text cannot reach the terminal as commands" {
+    assert line("a\u{1b}[2Jb\n  c\td") == "ab c d"
+}
+
+test "ages read like speech" {
+    let day: i64 = 86_400_000_000_000
+    assert age(0, 5_000_000_000) == "just now"
+    assert age(0, day / 24 * 3) == "3h ago"
+    assert age(0, day + 1) == "yesterday"
+    assert age(0, 12 * day) == "12d ago"
+    assert age(0, 90 * day) == "3mo ago"
+}
