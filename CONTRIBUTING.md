@@ -13,13 +13,22 @@ of `ferry status` and the versions of the agents are usually enough.
 
 ## Build and test
 
-[Install Blood 0.0.24](README.md#install), then:
+You need Xcode's command line tools (`xcode-select --install`) and [Blood](https://blood-lang.org) 0.0.24:
+
+```sh
+curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.24/tools/install/install.sh
+sh install.sh --version 0.0.24
+export PATH="$HOME/.blood/bin:$PATH"
+```
+
+Then, in your clone of ferry:
 
 ```sh
 blood check
 blood test
 blood build ferry.main -o build/ferry
 python3 tests/replay.py
+scripts/test-install.sh
 ```
 
 `blood test` covers the formats and the rules, on a disk that exists only in memory. `tests/replay.py`
@@ -28,11 +37,15 @@ stand-in for their APIs and in empty temporary homes. It needs no account and do
 sessions. It needs all four programs installed, so it does not run in CI: say in your pull request
 whether you ran it, and with which versions.
 
-To try your build by hand without touching your own sessions, give it another home:
+To use your build, copy `build/ferry` to a folder on your `PATH`. To try it without touching your own
+sessions, give it another home:
 
 ```sh
 HOME=$(mktemp -d) build/ferry status
 ```
+
+Do not try `ferry on` that way: macOS has one login item called ferry, whatever the home, and it would
+get in the way of yours.
 
 If you change when ferry adds, copies or starts over (`src/carry.blood`), check the model in `spec/` too.
 The [README](README.md#test) has the commands.
@@ -76,5 +89,6 @@ A maintainer reviews and merges. Your contribution is released under the [MIT Li
 
 ## Releases
 
-The version is in `package.blood` and in `src/main.blood`, and CI checks that they agree. A release is the
-tag `v` plus that version, on a commit where the replay passed.
+The version is in `package.blood` and in `src/main.blood`, and CI checks that they agree. A release is an
+annotated tag, `v` plus that version, on a commit where the replay passed. CI builds it and publishes it with
+the message of the tag as its notes.

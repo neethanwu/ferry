@@ -44,33 +44,43 @@ Antigravity CLI 1.6.4 on macOS. All four store sessions in private formats that 
 
 ## Install
 
-You need a Mac with Apple silicon, macOS 15 or later and Xcode's command line tools
-(`xcode-select --install`). ferry is built from source with [Blood](https://blood-lang.org) 0.0.24:
+You need a Mac with Apple silicon and macOS 15 or later.
 
 ```sh
-curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.24/tools/install/install.sh
-sh install.sh --version 0.0.24
-export PATH="$HOME/.blood/bin:$PATH"
-
-git clone https://github.com/neethanwu/ferry.git && cd ferry
-blood build ferry.main -o build/ferry
+curl -fsSL https://github.com/neethanwu/ferry/raw/main/install.sh | sh
 ```
 
-Then put `build/ferry` in a folder on your `PATH`. It is one file and needs nothing else to run, Blood
-included. Blood also runs on Linux, but ferry has not been tried there.
+This puts one program, `ferry`, in `/usr/local/bin` or `~/.local/bin` and changes nothing in your agents.
+Run it again to update. To remove ferry, run `ferry off` and delete the program and `~/.ferry`.
+
+Releases are built from their tag by [GitHub Actions](.github/workflows/ci.yml) and are not notarized by
+Apple. To build ferry yourself, see [CONTRIBUTING.md](CONTRIBUTING.md#build-and-test).
 
 ## Use
+
+In the folder you are working in, run `ferry`. Choose the conversation, then the agent to go on in:
+
+```
+ Continue in  Fix the login redirect bug
+
+ ▌ Codex                                                       3 turns to add
+   Grok Build                                                       new there
+   Antigravity                                                      new there
+   Claude Code                                                where it is now
+
+   ↑↓ choose   enter open   esc back
+```
+
+Or name the agent, and ferry takes you there directly:
 
 ```
 ferry claude [--session ID] [--no-open] [-- ARGS]
 ferry codex  [--session ID] [--no-open] [-- ARGS]
 ferry grok   [--session ID] [--no-open] [-- ARGS]
 ferry agy    [--session ID] [--no-open] [-- ARGS]
-ferry serve  [--scripts] [AGENT...]
-ferry status
 ```
 
-If the current folder has one conversation, ferry opens it. If it has several, you choose:
+It then only asks if the folder has several conversations:
 
 ```
  Continue in Codex                                               3 conversations here
@@ -95,16 +105,28 @@ Close the session in the agent you are switching to; the one you are leaving can
 
 ### In the background
 
-`ferry serve` watches the agents you have installed and carries every finished turn to the others, in
-every folder, until you stop it. Each conversation then shows up in every agent's own session list, so
-`claude --resume`, `codex resume`, `grok --resume` or `/resume` in `agy` picks it up without ferry. When
-it starts, it also carries the conversations of the last 24 hours. To leave an agent out, name the ones
-you want: `ferry serve claude codex`.
+```
+ferry on     [--scripts] [AGENT...]
+ferry off
+ferry status
+```
+
+`ferry on` watches the agents you have installed and carries every finished turn to the others, in every
+folder, until you run `ferry off`. It is a login item, so it is back after a restart. Each conversation then
+shows up in every agent's own session list, so `claude --resume`, `codex resume`, `grok --resume` or
+`/resume` in `agy` picks it up without ferry. When it starts, it also carries the conversations of the last
+24 hours. To leave an agent out, name the ones you want: `ferry on claude codex`. Run `ferry on` again after
+installing another agent.
+
+`ferry serve` does the same in a terminal, until you press Ctrl-C.
 
 - A session you have open is not written to. Its new turns arrive after you close it.
 - Sessions started by `claude -p`, `codex exec`, `grok -p` and `agy -p` are left out unless you pass
   `--scripts`.
 - Only text is copied, at most about 600 KB of it per conversation and agent.
+- It writes what it did to `~/.ferry/serve.log`: folders and numbers of turns, no conversation text.
+- macOS may ask whether ferry may look into Documents or Desktop. It asks Git there for the current commit;
+  if you refuse, everything else still works.
 - It can be killed at any time. The next run finishes what was left.
 - The note about branch and commits is added when you switch with a command like `ferry codex`,
   not in the background.
@@ -132,7 +154,7 @@ Not carried: images and attached files, reasoning, and sub-agent transcripts.
 - ferry holds Codex's own lock while it adds to a Codex session. Claude Code has no such lock. If you
   open a session in the same instant, it may miss the turns being added; ferry notices and continues
   in a new session. Grok Build has none either, and there ferry cannot tell: for a fraction of a second
-  while `ferry serve` adds to a session you are opening, Grok may show turns its model has not seen.
+  while the background adds to a session you are opening, Grok may show turns its model has not seen.
 - Antigravity keeps each conversation in a SQLite database. ferry locks it while it adds turns, and
   Antigravity waits for that. It holds on to a conversation until you quit, even after you moved to
   another one, so quit `agy` rather than only leaving the conversation.

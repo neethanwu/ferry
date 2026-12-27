@@ -36,3 +36,30 @@ jobs:
           version=$(sed -n 's/^ *version: "\(.*\)"/\1/p' package.blood)
           test "$(build/ferry --version)" = "ferry $version"
           case "$GITHUB_REF" in refs/tags/*) test "$GITHUB_REF_NAME" = "v$version" ;; esac
+      - run: scripts/test-install.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: build/release
+
+  # A tag that passed becomes a release. Its message is the release notes.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: macos-15
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Without this the tag arrives without its message.
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: build/release
+      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --notes-from-tag --title "ferry ${GITHUB_REF_NAME#v}" build/release/*
+        env:
+          GH_TOKEN: ${{ github.token }}
