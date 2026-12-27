@@ -126,9 +126,12 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
 class World:
     """One folder, an empty home for each agent and one stand-in API."""
 
+    made = []
+
     def __init__(self, name):
         self.name = name
         self.dir = os.path.realpath(tempfile.mkdtemp(prefix="ferry-replay-"))
+        World.made.append(self.dir)
         self.work = f"{self.dir}/work folder.v1"
         os.makedirs(self.work)
         os.makedirs(f"{self.dir}/codex")
@@ -1064,6 +1067,10 @@ def main():
             except Exception as e:
                 failed += 1
                 print("FAIL", type(e).__name__, str(e)[:1500])
+    # After a failure they stay, to look into.
+    if not failed:
+        for d in World.made:
+            shutil.rmtree(d, ignore_errors=True)
     sys.exit(1 if failed else 0)
 
 
