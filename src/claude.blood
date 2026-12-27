@@ -32,17 +32,55 @@ pub fn path_of(cwd: str, id: str) -> str needs { std.sys.Env } {
 
 /// Sessions started in `cwd`, newest first.
 pub fn sessions(cwd: str) -> Vec<ferry.Session> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
-    let dir = "${home()}/projects/${folder_of(cwd)}"
     let out: Vec<ferry.Session> = Vec.new()
-    if !std.sys.Fs.exists(dir)? { return out }
+    let dir = "${home()}/projects/${folder_of(cwd)}"
+    if std.sys.Fs.exists(dir)? { list(dir, mut out)? }
+    out.sort_by { a, b => b.modified.cmp(a.modified) }
+    out
+}
+
+/// Sessions of every folder.
+pub fn all() -> Vec<ferry.Session> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let out: Vec<ferry.Session> = Vec.new()
+    let root = "${home()}/projects"
+    if !std.sys.Fs.exists(root)? { return out }
+    for e in std.sys.Fs.list(root)? { if e.kind is .Dir { list("$root/${e.name}", mut out)? } }
+    out
+}
+
+fn list(dir: str, mut out: Vec<ferry.Session>) needs { std.sys.Fs } fails { std.sys.IoError } {
     for e in std.sys.Fs.list(dir)? {
         if !(e.kind is .File) || !e.name.ends_with(".jsonl") { continue }
         let path = "$dir/${e.name}"
-        let st = std.sys.Fs.stat(path)?
+        // Gone since the listing.
+        let st = std.sys.Fs.stat(path) catch { _ => continue }
         out.push(ferry.Session { id: e.name[0..e.name.len - 6].clone(), path, modified: st.modified.ns })
     }
-    out.sort_by { a, b => b.modified.cmp(a.modified) }
-    out
+}
+
+/// The folder the session at `path` was started in, and whether a script rather than a person
+/// started it. `.None` when the log does not say.
+pub fn about(path: str) -> Option<ferry.About> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = ferry.tail.slice(fd, 0, 1_048_576)?
+    let v = buf.view_of()
+    let folder = std.path.file_name(std.path.parent(path) ?? "") ?? ""
+    let at: u64 = 0
+    while at < v.len() {
+        let nl = std.num.min(std.bytes.find_byte(v, at, v.len(), '\n'), v.len())
+        let found: Option<ferry.About> = try {
+            let c = std.json.Cursor.new(v[at..nl])
+            let cwd = c.str_or("cwd", "")?
+            // The user may have moved to another folder in the middle of the session.
+            if cwd.len > 0 && folder_of(cwd) == folder {
+                .Some(ferry.About { cwd, scripted: c.str_or("entrypoint", "")?.starts_with("sdk") })
+            } else { .None }
+        } catch { std.json.Bad => .None }
+        if found is .Some(f) { return .Some(f) }
+        at = nl + 1
+    }
+    .None
 }
 
 /// One line of the log, reduced to what choosing the live path needs.
@@ -282,27 +320,34 @@ fn between(s: str, open: str, close: str) -> str {
 }
 
 /// True while a running Claude Code process has the session open.
-pub fn is_open(id: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+pub fn is_open(id: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } { status_of(id)? is .Some(_) }
+
+/// True while the agent is working on a turn.
+pub fn is_busy(id: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    match status_of(id)? { .Some(s) => s == "busy", .None => false }
+}
+
+/// What the running process that has the session open says it is doing.
+fn status_of(id: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     let dir = "${home()}/sessions"
-    if !std.sys.Fs.exists(dir)? { return false }
+    if !std.sys.Fs.exists(dir)? { return .None }
     for e in std.sys.Fs.list(dir)? {
         if !e.name.ends_with(".json") { continue }
         // The file can vanish between the listing and the read: that process has ended.
         let text = std.sys.Fs.read_text("$dir/${e.name}") catch { _ => continue }
-        let pid: u64 = try {
+        let (pid, status): (u64, str) = try {
             let c = std.json.Cursor.new(std.bytes.of_str(text))
-            if c.str_or("sessionId", "")? == id { c.u64_or("pid", 0)? } else { 0 }
-        } catch { std.json.Bad => 0 }
-        if pid > 0 && ferry.alive(pid) { return true }
+            if c.str_or("sessionId", "")? == id { (c.u64_or("pid", 0)?, c.str_or("status", "")?) } else { (0, "") }
+        } catch { std.json.Bad => (0, "") }
+        if pid > 0 && ferry.alive(pid) { return .Some(status) }
     }
-    false
+    .None
 }
 
-/// The live part of the session at `path`, byte for byte, as a new session `id`.
-pub fn copy(path: str, old: str, id: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+/// The live part of the first `size` bytes of the session at `path`, as a new session `id`.
+pub fn copy(path: str, size: u64, old: str, id: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
-    let size = std.sys.Fs.size(fd)?
     let (start, _, _) = window(fd, size)?
     ferry.rename(ferry.tail.slice(fd, start, size - start)?, old, id)
 }
@@ -367,7 +412,10 @@ pub fn leaf_in(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } 
     defer std.sys.Fs.close_quiet(move fd)
     let size = std.sys.Fs.size(fd)?
     let (start, _, _) = window(fd, size)?
-    let buf = ferry.tail.slice(fd, start, size - start)?
-    let (_, leaf, _) = scan(buf.view_of(), start)
+    leaf_of(ferry.tail.slice(fd, start, size - start)?.view_of())
+}
+
+pub fn leaf_of(data: [u8]) -> str {
+    let (_, leaf, _) = scan(data, 0)
     leaf
 }

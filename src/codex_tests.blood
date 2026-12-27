@@ -74,3 +74,16 @@ test "a new session lands in the folder of its day" {
         assert path_for("ID", "2026-01-02T03:04:05.678Z") == "/.codex/sessions/2026/01/02/rollout-2026-01-02T03-04-05-ID.jsonl"
     }
 }
+
+fn meta(source: str) -> str { "{\"type\":\"session_meta\",\"payload\":{\"cwd\":\"/w\",\"source\":$source}}\n" }
+
+test "scripts and sub-agents are told from people" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/person", std.bytes.of_str(meta("\"cli\"")))?
+        std.sys.Fs.write("/script", std.bytes.of_str(meta("\"exec\"")))?
+        std.sys.Fs.write("/helper", std.bytes.of_str(meta("{\"subagent\":\"review\"}")))?
+        assert about("/person")? is .Some(a) && a.cwd == "/w" && !a.scripted
+        assert about("/script")? is .Some(b) && b.scripted
+        assert about("/helper")? is .None
+    }
+}

@@ -22,11 +22,26 @@ sessions in private formats that can change in any release.
 ```
 ferry codex  [--session ID] [--no-open] [-- ARGS]
 ferry claude [--session ID] [--no-open] [-- ARGS]
+ferry serve  [--scripts]
 ferry status
 ```
 
 Ferry takes the newest conversation in the current folder unless you name one. Close the session in
 the agent you are switching to; the one you are leaving can stay open.
+
+### In the background
+
+`ferry serve` watches both agents and carries every finished turn across, in every folder, until you
+stop it. Each conversation then shows up in the other agent's own session list, so `codex resume` or
+`claude --resume` picks it up without Ferry. When it starts, it also carries the conversations of the
+last 24 hours.
+
+- A session you have open is not written to. Its new turns arrive after you close it.
+- Sessions started by `claude -p` and `codex exec` are left out unless you pass `--scripts`.
+- Only text is copied, at most about 600 KB of it per conversation.
+- It can be killed at any time. The next run finishes what was left.
+- The note about branch and commits is added when you switch with `ferry codex` or `ferry claude`,
+  not in the background.
 
 ## What is carried
 
@@ -47,6 +62,9 @@ Not carried: images and attached files, reasoning, and sub-agent transcripts.
 - Ferry adds to sessions it created, and only at the end.
 - If both sides got new turns since the last switch, nothing is merged. The one you are leaving
   continues in a new session and the other stays as it was.
+- Ferry holds Codex's own lock while it adds to a Codex session. Claude Code has no such lock. If you
+  open a session in the same instant, it may miss the turns being added; Ferry notices and continues
+  in a new session.
 - Links between sessions are kept in `~/.ferry/links.json`: ids, paths, offsets and a commit id, no
   conversation text.
 - Ferry makes no network requests. The agent you open sends the carried conversation to its own
@@ -70,6 +88,17 @@ python3 tests/replay.py
 `tests/replay.py` drives the real `claude` and `codex` programs through round trips against a local
 stand-in for their APIs. It uses empty temporary homes, so it needs no account and does not touch your
 sessions. Run it whenever either program updates.
+
+`spec/Sync.tla` is a TLA+ model of how Ferry keeps two sessions in line while the user, both agents
+and Ferry itself act in any order. It checks that originals are never written to, that every turn
+follows the conversation it was said in, and that no turn is left behind. Run it when you change
+`src/carry.blood`, with [tla2tools.jar](https://github.com/tlaplus/tlaplus/releases) 1.8.0:
+
+```
+cd spec
+java -cp tla2tools.jar tlc2.TLC -config Sync.cfg Sync.tla
+java -cp tla2tools.jar tlc2.TLC -config Rest.cfg Sync.tla
+```
 
 ## License
 

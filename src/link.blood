@@ -12,6 +12,8 @@ pub struct Side {
     tip: str
     /// Ferry created this session, so it may add to it.
     ours: bool
+    /// Ferry was the last to write to it.
+    fed: bool
 }
 
 @derive(std.Json)
@@ -21,11 +23,15 @@ pub struct Link {
     codex: Side
     /// Commit checked out at the last switch.
     head: str
+    /// The user made the last carry; false when `ferry serve` did it in the background.
+    told: bool
 }
 
 @derive(std.Json)
 pub struct Ledger {
     version: u64
+    /// Oldest first. A conversation that moves to a new pair of sessions gets a new link and keeps
+    /// the old one, and the newest link naming a session counts.
     links: Vec<Link>
 }
 

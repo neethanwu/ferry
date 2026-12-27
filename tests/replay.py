@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 FERRY = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "build/ferry")
@@ -327,6 +328,137 @@ def still_open():
     return w.name
 
 
+def killed_halfway():
+    """Ferry stopped between its two writes: the next run finishes the job without a trace."""
+    w = World("killed halfway")
+    w.claude("SAY-one")
+    [source] = w.logs("claude")
+    b, _ = w.ferry("codex", "--no-open")
+    ledger = f"{w.dir}/ferry/links.json"
+    # A new session is in the ledger but was not written.
+    os.remove(w.logs("codex")[0])
+    b, _ = w.ferry("codex", "--no-open")
+    once(w.codex("SAY-two", b), "SAY-one", "SAY-two")
+    a, _ = w.ferry("claude", "--no-open")
+    w.claude("SAY-three", a)
+    # Turns were added but the ledger does not know.
+    old = open(ledger).read()
+    w.ferry("codex", "--no-open")
+    with open(ledger, "w") as f:
+        f.write(old)
+    w.claude("SAY-four", a)
+    b2, said = w.ferry("codex", "--no-open")
+    assert b2 == b and "Added 1 turn " in said, said
+    once(w.codex("SAY-five", b), "SAY-one", "SAY-two", "SAY-three", "SAY-four", "SAY-five")
+    # The same, with new turns in the session that was added to.
+    w.ferry("claude", "--no-open")
+    w.claude("SAY-six", a)
+    old = open(ledger).read()
+    w.ferry("codex", "--no-open")
+    with open(ledger, "w") as f:
+        f.write(old)
+    w.codex("SAY-seven", b)
+    _, said = w.ferry("codex", "--no-open")
+    assert "Nothing new" in said, said
+    a2, said = w.ferry("claude", "--no-open")
+    assert a2 == a and "Added 1 turn " in said, said
+    once(w.claude("SAY-eight", a), *(f"SAY-{n}" for n in ("one", "two", "three", "four", "five", "six", "seven", "eight")))
+    assert len(w.logs("codex")) == 1 and len(w.logs("claude")) == 2 and os.path.exists(source), "extra sessions were left behind"
+    return w.name
+
+
+class Serving:
+    """`ferry serve` running in the background."""
+
+    def __init__(self, w, *args):
+        self.w = w
+        self.p = subprocess.Popen([FERRY, "serve", *args], env=w.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+    def until(self, agent, word, count=1):
+        """Waits for `word` in `count` logs of `agent` and returns the newest one's session id."""
+        end = time.time() + 20
+        while time.time() < end:
+            found = [p for p in self.w.logs(agent) if word in open(p).read()]
+            if len(found) == count:
+                return max(found, key=os.path.getmtime)[:-6][-36:]
+            time.sleep(0.2)
+        self.p.kill()
+        raise AssertionError(f"{word} did not reach {agent}: {self.p.stdout.read()}")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.p.kill()
+        self.p.wait()
+
+
+def serving(first, second):
+    """With `ferry serve` running, both agents have every turn without being asked."""
+    w = World(f"serve, {first} first")
+    talk = {"claude": w.claude, "codex": w.codex}
+    with Serving(w, "--scripts") as s:
+        talk[first]("SAY-one USE-TOOL")
+        [original] = w.logs(first)
+        before = digest(original)
+        b = s.until(second, "SAY-one")
+        text = talk[second]("SAY-two", b)
+        once(text, "SAY-one", "SAY-two")
+        assert "kept in line" in text, "the note did not reach the model"
+        a = s.until(first, "SAY-two")
+        s.p.kill()
+        talk[first]("SAY-three", a)
+    with Serving(w, "--scripts") as s:
+        s.until(second, "SAY-three")
+        text = talk[second]("SAY-four", b)
+        once(text, "SAY-one", "SAY-two", "SAY-three", "SAY-four")
+        in_order(text, "SAY-two", "SAY-three", "reply to SAY-three", "SAY-four")
+        s.until(first, "SAY-four")
+        size = [(p, os.path.getsize(p)) for p in w.logs(first) + w.logs(second)]
+        time.sleep(7)
+        assert size == [(p, os.path.getsize(p)) for p in w.logs(first) + w.logs(second)], "the server chases its own writes"
+        code, _, err = w.sh(FERRY, "serve")
+        assert code == 1 and "already running" in err, err
+        w.git("commit", "-q", "--allow-empty", "-m", "commit made meanwhile")
+        a2, said = w.ferry(first, "--no-open")
+        assert a2 == a and "commit made meanwhile" in said, said
+        text = talk[first]("SAY-five", a)
+        once(text, "SAY-one", "SAY-two", "SAY-three", "SAY-four", "SAY-five")
+        assert "commit made meanwhile" in text, "the Git note did not reach the model"
+        s.until(second, "SAY-five")
+    assert digest(original) == before, "the original session was changed"
+    assert len(w.logs(first)) == 2 and len(w.logs(second)) == 1, "extra sessions were left behind"
+    return w.name
+
+
+def serving_politely():
+    """The server leaves scripts alone, waits for open sessions, and is not mistaken for the user."""
+    w = World("serve leaves scripts and open sessions alone")
+    w.claude("SAY-script")
+    with Serving(w) as s:
+        time.sleep(6)
+        assert not w.logs("codex"), "a script's session was carried"
+    with Serving(w, "--scripts") as s:
+        b = s.until("codex", "SAY-script")
+        sid = os.path.basename(w.logs("claude")[0])[:-6]
+        os.makedirs(f"{w.dir}/codex/thread-writer-locks", exist_ok=True)
+        with open(f"{w.dir}/codex/thread-writer-locks/{b}.lock", "w") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            w.claude("SAY-two", sid)
+            before = digest(w.logs("codex")[0])
+            time.sleep(6)
+            assert digest(w.logs("codex")[0]) == before, "an open session was written to"
+        s.until("codex", "SAY-two")
+        w.claude("SAY-mine")
+        s.until("codex", "SAY-mine")
+        w.codex("SAY-other", b)
+        s.until("claude", "SAY-other")
+        # The newest Claude Code log is now the server's; the user's last conversation there is not.
+        c, _ = w.ferry("codex", "--no-open")
+        once(w.codex("SAY-last", c), "SAY-mine", "SAY-last")
+    return w.name
+
+
 def nothing_there():
     w = World("empty folder and empty session")
     _, said = w.ferry("codex", "--no-open", ok=False)
@@ -344,9 +476,10 @@ def nothing_there():
 
 def main():
     cases = [lambda: round_trip("claude", "codex"), lambda: round_trip("codex", "claude"), both_moved,
-             lambda: compacted("claude", "codex"), lambda: compacted("codex", "claude"), still_open, nothing_there]
+             lambda: compacted("claude", "codex"), lambda: compacted("codex", "claude"), still_open, nothing_there, killed_halfway,
+             lambda: serving("claude", "codex"), lambda: serving("codex", "claude"), serving_politely]
     failed = 0
-    with ThreadPoolExecutor(4) as pool:
+    with ThreadPoolExecutor(6) as pool:
         for job in [pool.submit(c) for c in cases]:
             try:
                 print("ok  ", job.result())

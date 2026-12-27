@@ -114,6 +114,22 @@ fn weight(p: Part) -> u64 {
     }
 }
 
+/// How many items `a` and `b` begin with in common. Tool traffic is matched by call id, since Ferry
+/// shortens its text.
+pub fn common(a: Vec<Item>, b: Vec<Item>) -> u64 {
+    let n: u64 = 0
+    while n < a.len() && n < b.len() && alike(a[n].part, b[n].part) { n += 1 }
+    n
+}
+
+fn alike(a: Part, b: Part) -> bool {
+    match a {
+        .Call { id, .. } => { let x = token(id, 64); match b { .Call { id, .. } => x == token(id, 64), _ => false } }
+        .Result { id, .. } => { let x = token(id, 64); match b { .Result { id, .. } => x == token(id, 64), _ => false } }
+        _ => a == b,
+    }
+}
+
 /// Index of the first item to carry so the total stays near `budget` bytes. The cut falls on a user
 /// message, so a call is never separated from its result.
 pub fn fit(items: Vec<Item>, budget: u64) -> u64 {

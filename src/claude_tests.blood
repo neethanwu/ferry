@@ -113,3 +113,14 @@ test "written records read back the same" {
         assert read("/s.jsonl", out.len(), tip)?.items.len() == 0
     }
 }
+
+test "the folder a session began in is found in its log" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p/-my-app")?
+        let log = "{\"type\":\"mode\"}\n{\"type\":\"user\",\"cwd\":\"/my/app\",\"entrypoint\":\"cli\"}\n{\"type\":\"user\",\"cwd\":\"/my/app/sub\"}\n"
+        std.sys.Fs.write("/p/-my-app/a.jsonl", std.bytes.of_str(log))?
+        assert about("/p/-my-app/a.jsonl")? is .Some(a) && a.cwd == "/my/app" && !a.scripted
+        std.sys.Fs.write("/p/-my-app/b.jsonl", std.bytes.of_str("{\"cwd\":\"/my/app\",\"entrypoint\":\"sdk-cli\"}\n"))?
+        assert about("/p/-my-app/b.jsonl")? is .Some(b) && b.scripted
+    }
+}

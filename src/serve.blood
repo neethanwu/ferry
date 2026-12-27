@@ -1,0 +1,82 @@
+/// `ferry serve`: watches both agents' sessions and carries each finished turn across, so either
+/// agent can pick a conversation up at any time.
+namespace ferry.serve
+
+/// How often session files are looked at.
+const EVERY_MS: i64 = 2_000
+/// A file must be left alone this long first: a turn's last records are written one by one.
+const SETTLED_NS: i64 = 1_500_000_000
+/// Conversations this recent when the server starts are carried too.
+const RECENT_NS: i64 = 86_400_000_000_000
+
+/// What became of one changed session.
+enum Seen {
+    /// Dealt with until it changes again.
+    Done
+    /// The agent is in the middle of a turn.
+    Busy
+    /// Waiting until this session of the other agent is closed.
+    Waiting { on: str }
+}
+
+pub fn serve(scripts: bool)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random, std.sys.Clock } {
+    let since = std.time.wall_ns() - RECENT_NS
+    let done: std.Map<str, i64> = std.Map.new()
+    let waiting: std.Map<str, str> = std.Map.new()
+    while true {
+        for a in [ferry.Agent.Claude, ferry.Agent.Codex] {
+            // A folder can disappear while it is being listed; the next round sees what is left.
+            let list = try { match a { .Claude => ferry.claude.all()?, .Codex => ferry.codex.all()? } } catch { std.sys.IoError { .. } => continue }
+            for s in list {
+                if s.modified < since || std.time.wall_ns() - s.modified < SETTLED_NS { continue }
+                if done.lookup_str(s.path) is .Some(at) { if at == s.modified { continue } }
+                if waiting.lookup_str(s.path) is .Some(on) {
+                    if ferry.carry.is_open(ferry.other(a), on) catch { std.sys.IoError { .. } => false } { continue }
+                }
+                waiting.insert(s.path.clone(), "")
+                match step(a, s, scripts) {
+                    .Done => { done.insert(s.path.clone(), s.modified) }
+                    .Busy => {}
+                    .Waiting { on } => { waiting.insert(s.path.clone(), on.clone()) }
+                }
+            }
+        }
+        std.time.sleep(std.time.millis(EVERY_MS))
+    }
+}
+
+/// Looks at one changed session. Trouble with it is reported and does not stop the others.
+fn step(a: ferry.Agent, s: ferry.Session, scripts: bool) -> Seen
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random, std.sys.Clock } {
+    let why: str = try {
+        let busy = match a { .Claude => ferry.claude.is_busy(s.id)?, .Codex => ferry.codex.is_busy(s.id, s.path)? }
+        if busy { return .Busy }
+        let ledger = ferry.link.load()?
+        let cwd: str = match ferry.carry.known(ledger, a, s.id) {
+            .Some(k) => ledger.links[k].cwd.clone(),
+            .None => {
+                let found = match a { .Claude => ferry.claude.about(s.path)?, .Codex => ferry.codex.about(s.path)? }
+                match found { .Some(f) => if f.scripted && !scripts { return .Done } else { f.cwd }, .None => return .Done }
+            }
+        }
+        // Without its folder a session cannot be opened anywhere.
+        if !std.sys.Fs.exists(cwd)? { return .Done }
+        let out = std.sys.Fs.with_lock("${ferry.link.dir()}/lock", .Exclusive, || ferry.carry.carry(a, cwd, s, false)?)?
+        if out.moved { std.sys.Stdio.write_out("${clock()}  $cwd: ${out.said}\n")? }
+        return .Done
+    } catch {
+        ferry.Stop { on, .. } => return if on.len > 0 { .Waiting { on } } else { .Done },
+        std.sys.IoError { path, kind } => "$path: $kind",
+        std.json.Bad => "the ledger is damaged",
+        std.Malformed { .. } => "the ledger is damaged",
+        std.os.Errno { code } => "system error $code",
+    }
+    std.sys.Stdio.eprintln("${clock()}  ${ferry.title(a)} session ${s.id}: $why")
+    .Done
+}
+
+fn clock() -> str needs { std.sys.Clock } {
+    let zone = std.sys.Clock.zone_offset(std.sys.Clock.wall()) catch { std.sys.IoError { .. } => 0 }
+    std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() + zone * 1_000_000_000 })[11..19].clone()
+}

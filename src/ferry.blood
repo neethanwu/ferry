@@ -8,6 +8,13 @@ pub struct Session {
     modified: i64
 }
 
+/// How a session began.
+pub struct About {
+    cwd: str
+    /// Started by a script (`claude -p`, `codex exec`) rather than a person.
+    scripted: bool
+}
+
 /// Whether process `pid` exists.
 pub fn alive(pid: u64) -> bool needs { std.sys.Process } {
     try { std.sys.Process.kill(pid, 0)?; true } catch { e => e.code == std.os.EPERM }

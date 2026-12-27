@@ -34,3 +34,12 @@ test "a session id is replaced everywhere" {
     b.push_str("old,old:oldx")
     assert ferry.rename(b, "old", "new").to_str()? == "new,new:newx"
 }
+
+test "appending says where its own bytes end" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/s", std.bytes.of_str("a\n"))?
+        assert append("/s", std.bytes.of_str("b\n"))? == 4
+        std.sys.Fs.write("/s", std.bytes.of_str("a\n{half"))?
+        assert append("/s", std.bytes.of_str("b\n"))? == 10
+    }
+}

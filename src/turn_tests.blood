@@ -72,3 +72,13 @@ test "names and ids are safe for both vendors" {
     assert token("aaaabbbb", 4) == "bbbb"
     assert token("", 4) == "tool"
 }
+
+test "turns present on both sides are recognised" {
+    let a: Vec<Item> = [at(0, .User { text: "go" }), at(1, call("toolu.1")), at(2, result("toolu.1")), at(3, .Agent { text: "done" })]
+    // Ferry rewrites call ids and shortens results on the way.
+    let b: Vec<Item> = [at(5, .User { text: "go" }), at(6, call("toolu_1")), at(7, .Result { id: "toolu_1", text: "cut" }), at(8, .Agent { text: "done" }), at(9, .User { text: "more" })]
+    assert common(a, b) == 4
+    assert common(b, a) == 4
+    assert common(a, [at(0, .User { text: "other" })]) == 0
+    assert common(a, Vec.new()) == 0
+}
