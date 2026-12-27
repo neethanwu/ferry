@@ -6,7 +6,10 @@ Package {
     entry: "ferry.main"
     // `execve`, so the agent replaces ferry and owns the terminal; and the terminal calls of `tui`.
     ffi: Ffi {}
-    deps: [Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }]
+    deps: [
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
     grants: [Grant { via: ["tui", "terminal"], caps: [.Env], allow_ffi: true }]
     toolchain: "0.0.24"
     caps: [.Fs, .Env, .Stdio, .Process, .Clock, .Random]

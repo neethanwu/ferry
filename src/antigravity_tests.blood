@@ -1,0 +1,129 @@
+namespace ferry.antigravity
+
+const NOW: str = "2026-01-02T03:04:06.000Z"
+
+fn item(part: ferry.turn.Part) -> ferry.turn.Item { ferry.turn.Item { at: "2026-01-02T03:04:05.006Z", offset: 0, id: "", part: part.clone() } }
+
+fn sample() -> Vec<ferry.turn.Item> {
+    [
+        item(.User { text: "a \"b\"\n<c> é" }),
+        item(.Agent { text: "looking" }),
+        item(.Call { id: "t1", name: "Bash", args: "{\"x\":1}" }),
+        item(.Result { id: "t1", text: "out" }),
+        item(.Call { id: "t2", name: "Read", args: "{}" }),
+        item(.Result { id: "t2", text: "" }),
+        item(.Agent { text: "done" }),
+    ]
+}
+
+fn asked(text: str) -> Vec<ferry.turn.Item> { [item(.User { text: text.clone() }), item(.Agent { text: "ok $text" })] }
+
+fn said_in(r: ferry.turn.Read) -> str {
+    let out: str = ""
+    for it in r.items {
+        out.push(match it.part { .User { text } => "u:$text ", .Agent { text } => "a:$text ", .Call { id, .. } => "c:$id ", .Result { text, .. } => "r:$text " })
+    }
+    out
+}
+
+/// Changes a conversation the way Antigravity would.
+fn edit(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db: bsqlite.Database = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+fn home_at() -> std.sys.EnvMap fails { std.Malformed } { std.sys.EnvMap.from([("HOME", "/h")])? }
+
+test "what Ferry writes reads back the same" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home_at()?), std.sys.Random.Live } {
+        let steps = write(sample(), "a note", NOW)
+        assert steps.len() == 7
+        store("c1", "/tmp/a b (é)#+@", "A \"title\"", steps, NOW)?
+        let path = path_of("c1")
+        let r = read(path, 0, "")?
+        assert ferry.turn.common(sample(), r.items) == 7
+        assert r.items.len() == 7
+        assert r.items[0].at == "2026-01-02T03:04:05.006Z"
+        assert r.end == 7
+        assert r.tip == tip_of(steps, 0)
+        assert size_of(path)? == 7
+        assert title_of(path) == "A \"title\""
+        let found = about(path)? ?? fail std.NotFound {}
+        assert found.cwd == "/tmp/a b (é)#+@"
+        assert !found.scripted
+        assert sessions("/tmp/a b (é)#+@")?.len() == 1
+        assert sessions("/tmp")?.len() == 0
+    }
+}
+
+test "only what was added since the tip is read" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home_at()?), std.sys.Random.Live } {
+        store("c1", "/w", "t", write(asked("one"), "note", NOW), NOW)?
+        let path = path_of("c1")
+        let old = read(path, 0, "")?
+        assert add(path, 3, write(asked("two"), "", NOW))?
+        assert !add(path, 3, write(asked("lost"), "", NOW))?
+        let new = read(path, old.end, old.tip)?
+        assert said_in(new) == "u:two a:ok two "
+        assert new.end == 5
+        assert !new.rewound
+        assert said_in(read(path, new.end, new.tip)?) == ""
+    }
+}
+
+test "a rewind counts as one only when it reaches turns read before" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home_at()?), std.sys.Random.Live } {
+        store("c1", "/w", "t", write(asked("one"), "note", NOW), NOW)?
+        let path = path_of("c1")
+        let old = read(path, 0, "")?
+        assert add(path, 3, write(asked("two"), "", NOW))?
+        // Back to before "two", taking the note with it, then something else.
+        edit(path, "DELETE FROM steps WHERE idx >= 2")?
+        assert add(path, 2, write(asked("three"), "", NOW))?
+        let kept = read(path, old.end, old.tip)?
+        assert said_in(kept) == "u:three a:ok three "
+        assert !kept.rewound
+        // Back to before "one": the same places hold other steps now.
+        edit(path, "DELETE FROM steps")?
+        assert add(path, 0, write([ferry.turn.Item { at: "2026-01-02T04:00:00.000Z", offset: 0, id: "", part: .User { text: "four" } }, item(.Agent { text: "4" })], "", "2026-01-02T04:00:00.000Z"))?
+        edit(path, "UPDATE steps SET metadata = (SELECT metadata FROM steps WHERE idx = 0) WHERE idx = 1")?
+        assert read(path, old.end, old.tip)?.rewound
+    }
+}
+
+test "a step that is still changing ends the read, unless the user went on" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home_at()?), std.sys.Random.Live } {
+        store("c1", "/w", "t", write(sample(), "", NOW), NOW)?
+        let path = path_of("c1")
+        edit(path, "UPDATE steps SET status = 2 WHERE idx = 2")?
+        let r = read(path, 0, "")?
+        // The reply that made the call waits with it.
+        assert said_in(r) == "u:a \"b\"\n<c> é "
+        assert r.end == 1
+        edit(path, "UPDATE steps SET status = 3 WHERE idx = 2")?
+        assert said_in(read(path, r.end, r.tip)?) == "a:looking c:t1 r:out c:t2 r: a:done "
+        edit(path, "UPDATE steps SET status = 8 WHERE idx = 5")?
+        assert add(path, 6, write(asked("next"), "", NOW))?
+        assert said_in(read(path, 0, "")?).ends_with("a:done u:next a:ok next ")
+    }
+}
+
+test "commands, attachments and failed tools" {
+    let body = std.bytes.Bytes.new()
+    let prompt = std.bytes.Bytes.new()
+    ferry.proto.put(mut prompt, 2, std.bytes.of_str("/compact"))
+    ferry.proto.put(mut body, 19, prompt.view_of())
+    assert typed(body.view_of()) == ""
+    let seen = std.bytes.Bytes.new()
+    let picture = std.bytes.Bytes.new()
+    ferry.proto.put(mut picture, 2, std.bytes.of_str("look"))
+    ferry.proto.put(mut picture, 9, [])
+    ferry.proto.put(mut seen, 19, picture.view_of())
+    assert typed(seen.view_of()) == "look\n[ferry: an image or file was not carried over]"
+    let failed = std.bytes.Bytes.new()
+    let why = std.bytes.Bytes.new()
+    ferry.proto.put(mut why, 2, std.bytes.of_str("no such file"))
+    ferry.proto.put(mut failed, 31, why.view_of())
+    assert returned(TOOL, failed.view_of()) == "no such file"
+}

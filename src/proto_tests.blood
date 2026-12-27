@@ -1,0 +1,28 @@
+namespace ferry.proto
+
+test "messages read back, field by field" {
+    let inner = std.bytes.Bytes.new()
+    put(mut inner, 1, std.bytes.of_str("one"))
+    put_number(mut inner, 3, 300)
+    put(mut inner, 1, std.bytes.of_str("two"))
+    let whole = std.bytes.Bytes.new()
+    put_number(mut whole, 2, 1)
+    put(mut whole, 140, inner.view_of())
+    let v = whole.view_of()
+    assert text(v, [140, 1]) == "one"
+    assert number(v, [140, 3]) == 300
+    assert each(v, [140], 1).len() == 2
+    assert text(v, [7]) == ""
+}
+
+test "damaged data reads as absent and never past the end" {
+    let whole = std.bytes.Bytes.new()
+    put(mut whole, 1, std.bytes.of_str("hello"))
+    let v = whole.view_of()
+    for n in 0..v.len() { assert text(v[0..n], [1]) == "" }
+    // A length of 2^63 and one that never ends.
+    let huge: [u8; 11] = [0x0a, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01]
+    assert each(huge, [], 1).len() == 0
+    let endless: [u8; 4] = [0x08, 0xff, 0xff, 0xff]
+    assert number(endless, [1]) == 0
+}

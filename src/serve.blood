@@ -27,7 +27,7 @@ pub fn serve(agents: Vec<ferry.Agent>, scripts: bool)
     while true {
         for a in agents {
             // A folder can disappear while it is being listed; the next round sees what is left.
-            let list = try { match a { .Claude => ferry.claude.all()?, .Codex => ferry.codex.all()?, .Grok => ferry.grok.all()? } } catch { std.sys.IoError { .. } => continue }
+            let list = try { match a { .Claude => ferry.claude.all()?, .Codex => ferry.codex.all()?, .Grok => ferry.grok.all()?, .Antigravity => ferry.antigravity.all()? } } catch { std.sys.IoError { .. } => continue }
             for s in list {
                 if s.modified < since || std.time.wall_ns() - s.modified < SETTLED_NS { continue }
                 for to in agents {
@@ -54,7 +54,7 @@ pub fn serve(agents: Vec<ferry.Agent>, scripts: bool)
 fn step(a: ferry.Agent, to: ferry.Agent, s: ferry.Session, scripts: bool) -> Seen
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random, std.sys.Clock } {
     let why: str = try {
-        let busy = match a { .Claude => ferry.claude.is_busy(s.id)?, .Codex => ferry.codex.is_busy(s.id, s.path)?, .Grok => ferry.grok.is_busy(s.id, s.path)? }
+        let busy = match a { .Claude => ferry.claude.is_busy(s.id)?, .Codex => ferry.codex.is_busy(s.id, s.path)?, .Grok => ferry.grok.is_busy(s.id, s.path)?, .Antigravity => ferry.antigravity.is_busy(s.id, s.path)? }
         if busy { return .Busy }
         let ledger = ferry.link.load()?
         let known: Option<str> = .None
@@ -62,7 +62,7 @@ fn step(a: ferry.Agent, to: ferry.Agent, s: ferry.Session, scripts: bool) -> See
         let cwd: str = match known {
             .Some(c) => c.clone(),
             .None => {
-                let found = match a { .Claude => ferry.claude.about(s.path)?, .Codex => ferry.codex.about(s.path)?, .Grok => ferry.grok.about(s.path)? }
+                let found = match a { .Claude => ferry.claude.about(s.path)?, .Codex => ferry.codex.about(s.path)?, .Grok => ferry.grok.about(s.path)?, .Antigravity => ferry.antigravity.about(s.path)? }
                 match found { .Some(f) => if f.scripted && !scripts { return .Done } else { f.cwd }, .None => return .Done }
             }
         }
@@ -73,7 +73,7 @@ fn step(a: ferry.Agent, to: ferry.Agent, s: ferry.Session, scripts: bool) -> See
         return .Done
     } catch {
         ferry.Stop { on, .. } => return if on.len > 0 { .Waiting { on } } else { .Done },
-        std.sys.IoError { path, kind } => "$path: $kind",
+        std.sys.IoError { path, kind } => if kind is .WouldBlock { return .Busy } else { "$path: $kind" },
         std.json.Bad => "the ledger is damaged",
         std.Malformed { .. } => "the ledger is damaged",
         std.os.Errno { code } => "system error $code",

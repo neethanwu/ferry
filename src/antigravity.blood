@@ -1,0 +1,401 @@
+/// Antigravity CLI conversations: one SQLite database each,
+/// `~/.gemini/antigravity-cli/conversations/<id>.db`.
+///
+/// Row `idx` of the table `steps` is one step: a prompt, a reply with the tools it calls, or what a
+/// tool returned. Its `step_payload` is a protobuf message. A rewind deletes rows; a compaction adds
+/// one and keeps the rest. Offsets into a conversation of this agent count steps, and the tip names a
+/// step and the time it was made, so a step that took the place of a deleted one is recognised.
+namespace ferry.antigravity
+
+/// Kinds of step.
+const PROMPT: i64 = 14
+const REPLY: i64 = 15
+const COMPACTION: i64 = 23
+const NOTICE: i64 = 101
+const TOOL: i64 = 132
+/// The status of a step that is finished.
+const DONE: i64 = 3
+
+/// Where SQLite keeps the lock that every open connection holds.
+const SHARED_AT: u64 = 0x40000002
+const SHARED_LEN: u64 = 510
+
+pub fn home() -> str needs { std.sys.Env } { "${std.sys.Env.var("HOME") ?? ""}/.gemini/antigravity-cli" }
+
+pub fn path_of(id: str) -> str needs { std.sys.Env } { "${home()}/conversations/$id.db" }
+
+fn id_of(path: str) -> str {
+    let name: str = std.path.file_name(path) ?? ""
+    if name.ends_with(".db") { name[0..name.len - 3].clone() } else { name }
+}
+
+/// Conversations started in `cwd`.
+pub fn sessions(cwd: str) -> Vec<ferry.Session> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let out: Vec<ferry.Session> = Vec.new()
+    for s in all()? {
+        let mine = match about(s.path)? { .Some(a) => a.cwd == cwd, .None => false }
+        if mine { out.push(ferry.Session { id: s.id.clone(), path: s.path.clone(), modified: s.modified }) }
+    }
+    out.sort_by { a, b => b.modified.cmp(a.modified) }
+    out
+}
+
+/// Conversations of every folder, sub-agents included.
+pub fn all() -> Vec<ferry.Session> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let out: Vec<ferry.Session> = Vec.new()
+    let dir = "${home()}/conversations"
+    if !std.sys.Fs.exists(dir)? { return out }
+    for e in std.sys.Fs.list(dir)? {
+        // A name that starts with a dot is one Ferry has not finished writing.
+        if !(e.kind is .File) || !e.name.ends_with(".db") || e.name.starts_with(".") { continue }
+        let path = "$dir/${e.name}"
+        let st = std.sys.Fs.stat(path)?
+        // Antigravity makes the file before it has anything to put in it.
+        if st.len == 0 { continue }
+        let modified = st.modified.ns
+        // While a conversation is open its latest steps are in SQLite's log.
+        let log = "$path-wal"
+        if std.sys.Fs.exists(log)? { modified = std.num.max(modified, std.sys.Fs.stat(log)?.modified.ns) }
+        out.push(ferry.Session { id: id_of(path), path: path.clone(), modified })
+    }
+    out
+}
+
+fn trouble(path: str, e: bsqlite.Error) -> std.sys.IoError {
+    std.sys.IoError { path: path.clone(), kind: match e { .Busy => .WouldBlock, .NotFound => .NotFound, .Full => .Other { code: std.os.ENOSPC }, _ => .Invalid } }
+}
+
+fn select(path: str, sql: str, from: i64) -> bsqlite.RowSet needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let db: bsqlite.Database = bsqlite.Database.open(path)?
+        defer bsqlite.Database.close(move db)
+        let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(from)]
+        db.query_params(sql, args.view_of())?
+    } catch { e => fail trouble(path, e) }
+}
+
+fn number(rows: bsqlite.RowSet, row: u64, column: u64) -> i64 { match rows.cell(row, column) { .Some(v) => v.as_i64() ?? 0, .None => 0 } }
+
+fn bytes(rows: bsqlite.RowSet, row: u64, column: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if rows.cell(row, column) is .Some(v) { if v.as_blob() is .Some(b) { out.push_bytes(b) } }
+    out
+}
+
+/// The folder the conversation was started in, and whether a script started it. `.None` for a sub-agent.
+pub fn about(path: str) -> Option<ferry.About> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rows = select(path, "SELECT data FROM trajectory_metadata_blob WHERE id = 'main' AND ? = 0", 0)?
+    let data = bytes(rows, 0, 0)
+    let v = data.view_of()
+    let at = ferry.proto.text(v, [1, 1])
+    if at.len == 0 { at = ferry.proto.text(v, [7]) }
+    if !at.starts_with("file://") || ferry.proto.text(v, [5]).len > 0 { return .None }
+    let cwd: str = ""
+    std.enc.push_percent_decode_lossy(mut cwd, at[7..at.len])
+    .Some(ferry.About { cwd, scripted: ferry.proto.number(v, [25]) == 2 })
+}
+
+fn titles_file(path: str) -> str { "${std.path.parent(std.path.parent(path) ?? ".") ?? "."}/annotations/${id_of(path)}.pbtxt" }
+
+/// The title Antigravity or the user gave the conversation, or empty.
+pub fn title_of(path: str) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(titles_file(path)) catch { _ => return "" }
+    if !text.starts_with("title:") { return "" }
+    let rest = std.text.trim(text[6..text.len])
+    // A quoted string is written the way JSON does it, but for a few escapes nobody types in a title.
+    try { std.json.Cursor.new(std.bytes.of_str(rest)).as_str()? } catch { std.json.Bad => "" }
+}
+
+/// `idx` and the time a step was made, from its metadata.
+fn mark(idx: i64, meta: [u8]) -> str { "$idx@${ferry.proto.number(meta, [1, 1])}.${ferry.proto.number(meta, [1, 2])}" }
+
+fn index_in(tip: str) -> i64 {
+    let at = std.text.find(tip, "@") catch { NotFound => return -1 }
+    std.num.parse_i64(tip[0..at]) catch { _ => -1 }
+}
+
+/// Whether a step can still change.
+fn moving(status: i64) -> bool { status == 0 || status == 1 || status == 2 || status == 8 || status == 9 || status == 11 }
+
+/// Steps the conversation has, counting the place of any that are missing.
+pub fn size_of(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    (number(select(path, "SELECT max(idx) + 1 FROM steps WHERE idx >= ?", 0)?, 0, 0)).to_u64()
+}
+
+/// Reads the conversation, or what was said since step `from`, where `tip` names the last step already
+/// carried. A compaction shortens only what the model sees, so the whole conversation is still here.
+pub fn read(path: str, from: u64, tip: str) -> ferry.turn.Read needs { std.sys.Fs } fails { std.sys.IoError } {
+    let first = if from == 0 { 0 } else if tip.len > 0 { index_in(tip) } else { from.to_i64() - 1 }
+    let rows = select(path, "SELECT idx, step_type, status, metadata, step_payload FROM steps WHERE idx >= ? ORDER BY idx", first)?
+    let row: u64 = 0
+    if from > 0 {
+        // The step carried last has to be there still. Those after it are read again: they were not
+        // part of the conversation, and a rewind may have put others in their place.
+        let same = rows.len() > 0 && number(rows, 0, 0) == first && (tip.len == 0 || mark(first, bytes(rows, 0, 3).view_of()) == tip)
+        if !same { return ferry.turn.Read { items: Vec.new(), end: from, tip: tip.clone(), rewound: true } }
+        row = 1
+    }
+    let asked: u64 = 0
+    for i in row..rows.len() { if number(rows, i, 1) == PROMPT { asked = i } }
+    let items: Vec<ferry.turn.Item> = Vec.new()
+    let end = std.num.max(from, if rows.len() > 0 { number(rows, rows.len() - 1, 0).to_u64() + 1 } else { 0 })
+    for i in row..rows.len() {
+        let idx = number(rows, i, 0)
+        // Antigravity is still working on this one. A step left behind by a crash has a prompt after it.
+        if moving(number(rows, i, 2)) && i >= asked { end = idx.to_u64(); break }
+        let meta = bytes(rows, i, 3)
+        step(number(rows, i, 1), mark(idx, meta.view_of()), idx.to_u64(), meta.view_of(), bytes(rows, i, 4).view_of(), mut items)
+    }
+    let (settled, upto) = ferry.turn.settle(items, end)
+    // A step is carried whole, so one with a call that has no result yet is left for the next read.
+    let out: Vec<ferry.turn.Item> = Vec.new()
+    for it in settled { if it.offset < upto { out.push(it.clone()) } }
+    let last: str = if out.len() > 0 { out[out.len() - 1].id.clone() } else { tip.clone() }
+    ferry.turn.Read { items: move out, end: upto, tip: last, rewound: false }
+}
+
+fn step(kind: i64, id: str, offset: u64, meta: [u8], data: [u8], mut out: Vec<ferry.turn.Item>) {
+    let at = ferry.turn.stamp(ferry.proto.number(meta, [1, 1]).to_i64() * 1_000_000_000 + ferry.proto.number(meta, [1, 2]).to_i64())
+    if kind == PROMPT {
+        let text = typed(data)
+        if text.len > 0 { out.push(ferry.turn.Item { at, offset, id: id.clone(), part: .User { text } }) }
+        return
+    }
+    if kind == REPLY {
+        let text = ferry.proto.text(data, [20, 1])
+        if text.len > 0 { out.push(ferry.turn.Item { at: at.clone(), offset, id: id.clone(), part: .Agent { text } }) }
+        for c in ferry.proto.each(data, [20], 7) {
+            let call = data[c.at..c.end]
+            let args = ferry.proto.text(call, [3])
+            let part: ferry.turn.Part = .Call { id: ferry.proto.text(call, [1]), name: ferry.proto.text(call, [2]), args: if args.len > 0 { args } else { "{}" } }
+            out.push(ferry.turn.Item { at: at.clone(), offset, id: id.clone(), part })
+        }
+        return
+    }
+    let call = ferry.proto.text(meta, [4, 1])
+    if call.len > 0 { out.push(ferry.turn.Item { at, offset, id: id.clone(), part: .Result { id: call, text: returned(kind, data) } }) }
+}
+
+/// What the user typed.
+fn typed(data: [u8]) -> str {
+    let text = ferry.proto.text(data, [19, 2])
+    if text.len == 0 { text = ferry.proto.text(data, [19, 1]) }
+    if text.len == 0 { for i in ferry.proto.each(data, [19], 3) { text.push(ferry.proto.text(data[i.at..i.end], [1])) } }
+    // The command is stored as a prompt, but the model never saw it as one.
+    if text == "/compact" || text.starts_with("/compact ") { return "" }
+    if ferry.proto.each(data, [19], 5).len() + ferry.proto.each(data, [19], 9).len() > 0 {
+        if text.len > 0 { text.push("\n") }
+        text.push("[ferry: an image or file was not carried over]")
+    }
+    text
+}
+
+/// What a tool returned, or why it failed.
+fn returned(kind: i64, data: [u8]) -> str {
+    let text = if kind == TOOL { ferry.proto.text(data, [140, 2, 1]) } else { "" }
+    for part in [9u64, 3, 2, 1] { if text.len == 0 { text = ferry.proto.text(data, [31, part]) } }
+    if text.len == 0 && kind != TOOL { return "[ferry: this tool's result could not be read]" }
+    text
+}
+
+/// True while Antigravity has the conversation open. It also keeps one in memory after the user went
+/// on to another, and would write its own steps over any added meanwhile, so that counts as open.
+pub fn is_open(id: str) -> bool needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    ferry.held("${home()}/presence/$id.lock", .ExclusiveNonBlocking)? || ferry.held(path_of(id), .RangeTestExclusive { start: SHARED_AT, len: SHARED_LEN })?
+}
+
+/// True while Antigravity is working on a turn.
+pub fn is_busy(id: str, path: str) -> bool needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    if !is_open(id)? { return false }
+    let rows = select(path, "SELECT step_type, status, step_payload FROM steps WHERE step_type <> 101 AND idx >= ? ORDER BY idx DESC LIMIT 1", 0)?
+    if rows.len() == 0 { return false }
+    let kind = number(rows, 0, 0)
+    if moving(number(rows, 0, 1)) || kind == PROMPT { return true }
+    if kind == REPLY { return ferry.proto.each(bytes(rows, 0, 2).view_of(), [20], 7).len() > 0 }
+    ferry.proto.text(bytes(rows, 0, 2).view_of(), [5, 4, 1]).len > 0
+}
+
+/// One row to be written.
+pub struct Step {
+    kind: i64
+    meta: std.bytes.Bytes
+    data: std.bytes.Bytes
+}
+
+/// Steps for `items`. `note` goes last as a notice, which the model sees and the interface hides.
+pub fn write(items: Vec<ferry.turn.Item>, note: str, now: str) -> Vec<Step> {
+    let out: Vec<Step> = Vec.new()
+    let i: u64 = 0
+    while i < items.len() {
+        let at = if items[i].at.len > 0 { items[i].at.clone() } else { now.clone() }
+        let body = std.bytes.Bytes.new()
+        match items[i].part {
+            .User { text } => {
+                let item = std.bytes.Bytes.new()
+                ferry.proto.put(mut item, 1, std.bytes.of_str(text))
+                ferry.proto.put(mut body, 2, std.bytes.of_str(text))
+                ferry.proto.put(mut body, 3, item.view_of())
+                out.push(made(PROMPT, at, 4, [], 19, body.view_of()))
+            }
+            .Agent { text } => {
+                ferry.proto.put(mut body, 1, std.bytes.of_str(text))
+                ferry.proto.put(mut body, 8, std.bytes.of_str(text))
+                // Text and the call that follows it are one reply.
+                if i + 1 < items.len() { if items[i + 1].part is .Call { id, name, args } {
+                    ferry.proto.put(mut body, 7, called(id, name, args).view_of())
+                    i += 1
+                } }
+                out.push(reply(at, mut body))
+            }
+            .Call { id, name, args } => {
+                ferry.proto.put(mut body, 7, called(id, name, args).view_of())
+                out.push(reply(at, mut body))
+            }
+            .Result { text, .. } => {
+                // A result always comes right after its call.
+                if i > 0 { if items[i - 1].part is .Call { id, name, args } { out.push(result(at, id, name, args, text)) } }
+            }
+        }
+        i += 1
+    }
+    if note.len > 0 {
+        let body = std.bytes.Bytes.new()
+        ferry.proto.put(mut body, 1, std.bytes.of_str(note))
+        out.push(made(NOTICE, now, 5, [], 114, body.view_of()))
+    }
+    out
+}
+
+fn reply(at: str, mut body: std.bytes.Bytes) -> Step {
+    // It stopped where the model meant to.
+    ferry.proto.put_number(mut body, 12, 2)
+    made(REPLY, at, 2, [], 20, body.view_of())
+}
+
+fn arguments(args: str) -> str { if ferry.claude.is_object(args) { args.clone() } else { "{\"input\":${ferry.turn.quoted(args)}}" } }
+
+fn called(id: str, name: str, args: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    ferry.proto.put(mut out, 1, std.bytes.of_str(ferry.turn.token(id, 64)))
+    ferry.proto.put(mut out, 2, std.bytes.of_str(ferry.turn.token(name, 64)))
+    ferry.proto.put(mut out, 3, std.bytes.of_str(arguments(args)))
+    out
+}
+
+fn result(at: str, id: str, name: str, args: str, text: str) -> Step {
+    // Shown as the tool's name, with its arguments when unfolded.
+    let part = std.bytes.Bytes.new()
+    ferry.proto.put(mut part, 1, std.bytes.of_str(ferry.turn.shorten_line(ferry.list.line(args), 60)))
+    let look = std.bytes.Bytes.new()
+    ferry.proto.put(mut look, 5, std.bytes.of_str(ferry.turn.token(name, 64)))
+    ferry.proto.put(mut look, 9, part.view_of())
+    let got = std.bytes.Bytes.new()
+    ferry.proto.put(mut got, 1, std.bytes.of_str(text))
+    ferry.proto.put(mut got, 3, look.view_of())
+    let body = std.bytes.Bytes.new()
+    ferry.proto.put(mut body, 2, got.view_of())
+    made(TOOL, at, 2, called(id, name, args).view_of(), 140, body.view_of())
+}
+
+/// A finished step. `by` says who it came from, `call` is the tool call it answers, and `body` goes
+/// into field `field`.
+fn made(kind: i64, at: str, by: u64, call: [u8], field: u64, body: [u8]) -> Step {
+    let ns: i64 = match (try std.time.parse_rfc3339(at)) { .Ok(t) => t.ns, .Err(_) => 0 }
+    let when = std.bytes.Bytes.new()
+    ferry.proto.put_number(mut when, 1, (ns / 1_000_000_000).to_u64())
+    ferry.proto.put_number(mut when, 2, (ns % 1_000_000_000).to_u64())
+    let meta = std.bytes.Bytes.new()
+    ferry.proto.put(mut meta, 1, when.view_of())
+    ferry.proto.put_number(mut meta, 3, by)
+    if call.len() > 0 { ferry.proto.put(mut meta, 4, call) }
+    ferry.proto.put(mut meta, 8, when.view_of())
+    let data = std.bytes.Bytes.new()
+    ferry.proto.put_number(mut data, 1, kind.to_u64())
+    ferry.proto.put_number(mut data, 4, DONE.to_u64())
+    ferry.proto.put(mut data, 5, meta.view_of())
+    ferry.proto.put(mut data, field, body)
+    Step { kind, meta: move meta, data: move data }
+}
+
+/// The tip after `steps` have become rows `first` and on. The notice at the end is not part of the
+/// conversation.
+pub fn tip_of(steps: Vec<Step>, first: u64) -> str {
+    let i = steps.len()
+    while i > 0 {
+        i -= 1
+        if steps[i].kind != NOTICE { return mark((first + i).to_i64(), steps[i].meta.view_of()) }
+    }
+    ""
+}
+
+/// The tables of a conversation, as Antigravity 1.6.4 makes them.
+const TABLES: str = "PRAGMA user_version = 1;
+CREATE TABLE `trajectory_meta` (`trajectory_id` text,`cascade_id` text,`trajectory_type` integer,`source` integer,PRIMARY KEY (`trajectory_id`));
+CREATE TABLE `steps` (`idx` integer,`step_type` integer NOT NULL DEFAULT 0,`status` integer NOT NULL DEFAULT 0,`has_subtrajectory` numeric NOT NULL DEFAULT false,`metadata` blob,`error_details` blob,`permissions` blob,`task_details` blob,`render_info` blob,`step_payload` blob,`step_format` integer NOT NULL DEFAULT 0,PRIMARY KEY (`idx`));
+CREATE INDEX `idx_steps_status` ON `steps`(`status`);
+CREATE INDEX `idx_steps_step_type` ON `steps`(`step_type`);
+CREATE TABLE `gen_metadata` (`idx` integer,`data` blob,`size` integer NOT NULL DEFAULT 0,PRIMARY KEY (`idx`));
+CREATE TABLE `executor_metadata` (`idx` integer,`data` blob,PRIMARY KEY (`idx`));
+CREATE TABLE `parent_references` (`idx` integer,`data` blob,PRIMARY KEY (`idx`));
+CREATE TABLE `trajectory_metadata_blob` (`id` text DEFAULT \"main\",`data` blob,PRIMARY KEY (`id`));
+CREATE TABLE `battle_mode_infos` (`idx` integer,`data` blob,PRIMARY KEY (`idx`));"
+
+fn insert(mut db: bsqlite.Database, steps: Vec<Step>, first: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for i in 0..steps.len() {
+        let row: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.Int((first + i).to_i64()), bsqlite.OwnedVal.Int(steps[i].kind), bsqlite.OwnedVal.Int(DONE),
+            bsqlite.OwnedVal.blob(steps[i].meta.view_of()), bsqlite.OwnedVal.blob(steps[i].data.view_of()),
+        ]
+        let _ = db.exec_params("INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (?, ?, ?, ?, ?)", row.view_of())?
+    }
+}
+
+/// Creates conversation `id`. It gets its name only once it is whole: Antigravity would list one that
+/// is only partly there.
+pub fn store(id: str, cwd: str, title: str, steps: Vec<Step>, now: str) needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let path = path_of(id)
+    let draft = "${std.path.parent(path) ?? "."}/.ferry-$id"
+    let run = std.Uuid.v4()?.text()
+    let at = "file://${ferry.percent(cwd, "-_.~/$&+,:;=@")}"
+    let place = std.bytes.Bytes.new()
+    ferry.proto.put(mut place, 1, std.bytes.of_str(at))
+    let begun = made(NOTICE, now, 5, [], 1, [])
+    let info = std.bytes.Bytes.new()
+    ferry.proto.put(mut info, 1, place.view_of())
+    for f in ferry.proto.each(begun.meta.view_of(), [], 1) { ferry.proto.put(mut info, 2, begun.meta.view_of()[f.at..f.end]) }
+    ferry.proto.put(mut info, 6, std.bytes.of_str(id))
+    ferry.proto.put(mut info, 7, std.bytes.of_str(at))
+    // Started by a person, so Antigravity lists it.
+    ferry.proto.put_number(mut info, 25, 1)
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    std.sys.Fs.make_dir_all(std.path.parent(titles_file(path)) ?? ".")?
+    std.sys.Fs.write_atomic(titles_file(path), std.bytes.of_str("title:${ferry.turn.quoted(title)}"))?
+    try {
+        let db: bsqlite.Database = bsqlite.Database.open_rw(draft)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec(TABLES)?
+        db.transaction { d =>
+            // 4 is a conversation, 17 the CLI.
+            let head: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(run), bsqlite.OwnedVal.text(id)]
+            let _ = d.exec_params("INSERT INTO trajectory_meta VALUES (?, ?, 4, 17)", head.view_of())?
+            let blob: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.blob(info.view_of())]
+            let _ = d.exec_params("INSERT INTO trajectory_metadata_blob VALUES ('main', ?)", blob.view_of())?
+            insert(mut d, steps, 0)?
+        }?
+    } catch { e => fail trouble(draft, e) }
+    std.sys.Fs.rename(draft, path)?
+}
+
+/// Adds `steps` to a conversation Ferry created. False, with nothing written, when it is open or no
+/// longer has `size` steps. Antigravity cannot open it meanwhile, so it never sees half of them.
+pub fn add(path: str, size: u64, steps: Vec<Step>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let db: bsqlite.Database = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("PRAGMA locking_mode = EXCLUSIVE")?
+        let now = db.query("SELECT max(idx) + 1 FROM steps")?
+        if number(now, 0, 0).to_u64() != size { return false }
+        db.transaction { d => insert(mut d, steps, size)? }?
+        true
+    } catch { e => if e is .Busy { false } else { fail trouble(path, e) } }
+}

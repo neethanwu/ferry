@@ -8,6 +8,7 @@ usage:
   ferry claude [options] [-- ARGS]   continue this folder's conversation in Claude Code
   ferry codex  [options] [-- ARGS]   ... in Codex
   ferry grok   [options] [-- ARGS]   ... in Grok Build
+  ferry agy    [options] [-- ARGS]   ... in Antigravity CLI
   ferry serve [--scripts] [AGENT...] keep every folder's conversations in line in the background,
                                      between the agents named or else all that are installed
   ferry status                       list this folder's conversations and where they are
@@ -15,20 +16,20 @@ usage:
 options:
   --session ID   carry this session instead of choosing from a list
   --no-open      prepare the session and print the command to open it
-  --scripts      also carry sessions started by claude -p, codex exec and grok -p
+  --scripts      also carry sessions started by claude -p, codex exec, grok -p and agy -p
   --help, --version
 
 ARGS after -- are passed to the agent.
 "
 
 @derive(Copy, Eq, std.Json)
-pub enum Agent { Claude, Codex, Grok }
+pub enum Agent { Claude, Codex, Grok, Antigravity }
 
-pub fn agents() -> Vec<Agent> { [.Claude, .Codex, .Grok] }
-pub fn title(a: Agent) -> str { match a { .Claude => "Claude Code", .Codex => "Codex", .Grok => "Grok Build" } }
+pub fn agents() -> Vec<Agent> { [.Claude, .Codex, .Grok, .Antigravity] }
+pub fn title(a: Agent) -> str { match a { .Claude => "Claude Code", .Codex => "Codex", .Grok => "Grok Build", .Antigravity => "Antigravity" } }
 
 /// What the user types to name an agent, which is also the name of its program.
-pub fn verb(a: Agent) -> str { match a { .Claude => "claude", .Codex => "codex", .Grok => "grok" } }
+pub fn verb(a: Agent) -> str { match a { .Claude => "claude", .Codex => "codex", .Grok => "grok", .Antigravity => "agy" } }
 
 fn named(s: str) -> Option<Agent> {
     for a in agents() { if verb(a) == s { return .Some(a) } }
@@ -188,7 +189,7 @@ fn run(a: Vec<str>) -> u8
     let done = std.sys.Fs.with_lock("${ferry.link.dir()}/lock", .Exclusive, || ferry.carry.carry(source.from, to, cwd, source.session, true)?)?
     std.sys.Stdio.write_out("${done.said}\n")?
     if done.note.len > 0 { std.sys.Stdio.write_out("${done.note}\n")? }
-    let argv: Vec<str> = if to is .Codex { ["codex", "resume", done.id] } else { [verb, "--resume", done.id] }
+    let argv: Vec<str> = match to { .Codex => ["codex", "resume", done.id], .Antigravity => ["agy", "--conversation", done.id], _ => [verb, "--resume", done.id] }
     for r in o.rest { argv.push(r.clone()) }
     if !o.open {
         std.sys.Stdio.write_out("Open it with: ${std.text.join(argv, " ")}\n")?
@@ -201,7 +202,7 @@ fn run(a: Vec<str>) -> u8
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.ProcSys, std.sys.Random, std.sys.Clock } {
     let why = try { return provide { std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } { run(std.os.args())? } } catch {
         Stop { why, .. } => why,
-        std.sys.IoError { path, kind } => "$path: $kind",
+        std.sys.IoError { path, kind } => if kind is .WouldBlock { "$path is being written to right now; try again" } else { "$path: $kind" },
         std.json.Bad => "~/.ferry/links.json is damaged; move it away to start over",
         std.Malformed { .. } => "~/.ferry/links.json is damaged; move it away to start over",
         std.os.Errno { code } => "system error $code",

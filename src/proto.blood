@@ -1,0 +1,103 @@
+/// Just enough of the protobuf wire format to read a few known fields and to write messages. Data
+/// that does not parse reads as absent.
+namespace ferry.proto
+
+/// One field of a message. For a string, bytes or nested message the content is `at..end`.
+pub struct Field {
+    number: u64
+    value: u64
+    at: u64
+    end: u64
+}
+
+/// Reads the varint at `at`; returns it and the place after it. That place is past the end when the
+/// data stops too early.
+fn varint(data: [u8], at: u64) -> (u64, u64) {
+    let out: u64 = 0
+    let shift: u64 = 0
+    let i = at
+    while i < data.len() && shift < 64 {
+        let b = data[i].to_u64()
+        out |= (b & 0x7f) << shift
+        i += 1
+        if b < 0x80 { return (out, i) }
+        shift += 7
+    }
+    (0, data.len() + 1)
+}
+
+/// Fields of the message in `data[from..to]`.
+fn fields(data: [u8], from: u64, to: u64) -> Vec<Field> {
+    let out: Vec<Field> = Vec.new()
+    let i = from
+    while i < to {
+        let (key, a) = varint(data, i)
+        let f = Field { number: key >> 3, value: 0, at: a, end: a }
+        let kind = key & 7
+        if a > to { break }
+        if kind == 0 {
+            let (n, b) = varint(data, a)
+            f.value = n
+            f.end = b
+        } else if kind == 1 { f.end = a + 8 }
+        else if kind == 5 { f.end = a + 4 }
+        else if kind == 2 {
+            let (n, b) = varint(data, a)
+            if b > to || n > to - b { break }
+            f.at = b
+            f.end = b + n
+        } else { break }
+        if f.end > to { break }
+        i = f.end
+        out.push(f)
+    }
+    out
+}
+
+/// Every field `number` of the message found by following `path` from the outside in.
+pub fn each(data: [u8], path: [u64], number: u64) -> Vec<Field> {
+    let from: u64 = 0
+    let to = data.len()
+    for p in path {
+        let hit: Option<Field> = .None
+        for f in fields(data, from, to) { if f.number == p { hit = .Some(f); break } }
+        match hit { .Some(f) => { from = f.at; to = f.end }, .None => return Vec.new() }
+    }
+    let out: Vec<Field> = Vec.new()
+    for f in fields(data, from, to) { if f.number == number { out.push(f.clone()) } }
+    out
+}
+
+fn first(data: [u8], path: [u64]) -> Option<Field> {
+    let found = each(data, path[0..path.len() - 1], path[path.len() - 1])
+    if found.len() > 0 { .Some(found[0].clone()) } else { .None }
+}
+
+/// The string at `path`, or empty.
+pub fn text(data: [u8], path: [u64]) -> str {
+    match first(data, path) { .Some(f) => std.text.from_utf8_slice(data[f.at..f.end]) catch { std.Malformed { .. } => "" }, .None => "" }
+}
+
+/// The number at `path`, or 0.
+pub fn number(data: [u8], path: [u64]) -> u64 { match first(data, path) { .Some(f) => f.value, .None => 0 } }
+
+fn push(mut out: std.bytes.Bytes, n: u64) {
+    let left = n
+    while left >= 0x80 {
+        out.push_byte((left & 0x7f | 0x80).to_u8())
+        left >>= 7
+    }
+    out.push_byte(left.to_u8())
+}
+
+/// Adds field `number` holding a string, bytes or a message.
+pub fn put(mut out: std.bytes.Bytes, number: u64, content: [u8]) {
+    push(mut out, number << 3 | 2)
+    push(mut out, content.len())
+    out.push_bytes(content)
+}
+
+pub fn put_number(mut out: std.bytes.Bytes, number: u64, value: u64) {
+    push(mut out, number << 3)
+    push(mut out, value)
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replays switches between the real `claude`, `codex` and `grok` programs.
+"""Replays switches between the real `claude`, `codex`, `grok` and `agy` programs.
 
 They run against a local stand-in for their model APIs and against empty home folders, so this needs
 no account and never touches your own sessions. Every check looks at what the program actually sent
@@ -16,6 +16,7 @@ import pty
 import re
 import select
 import socketserver
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -59,9 +60,14 @@ def openai(model, item):
     ])
 
 
+def gemini(part):
+    return b"data: " + json.dumps({"candidates": [{"content": {"role": "model", "parts": [part]}, "finishReason": "STOP", "index": 0}],
+                                   "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 3, "totalTokenCount": 8}}).encode() + b"\r\n\r\n"
+
+
 def last_said(items):
     """The newest input that is not injected context, to decide what to answer."""
-    return next((json.dumps(i) for i in reversed(items) if i.get("role") not in ("system", "developer")), "")
+    return next((json.dumps(i) for i in reversed(items) if i.get("role") not in ("system", "developer") and "<SYSTEM_MESSAGE>" not in json.dumps(i)), "")
 
 
 class Api(http.server.BaseHTTPRequestHandler):
@@ -86,11 +92,14 @@ class Api(http.server.BaseHTTPRequestHandler):
         if path.endswith("/count_tokens"):
             return self.send(b'{"input_tokens":10}')
         self.server.seen.append(body)
-        items = body.get("messages") or body.get("input") or []
+        items = body.get("messages") or body.get("input") or body.get("contents") or []
         last = last_said(items)
         words = re.findall(r"SAY-\w+", last)
         text = f"reply to {words[-1] if words else 'nothing'}"
-        tool = "USE-TOOL" in last and "tool_result" not in last and "call_output" not in last
+        tool = "USE-TOOL" in last and "tool_result" not in last and "call_output" not in last and "functionResponse" not in last
+        if path.endswith(":streamGenerateContent"):
+            args = {"CommandLine": "echo tool-says-hi", "WaitMsBeforeAsync": 5000, "toolSummary": "greet"}
+            return self.send(gemini({"functionCall": {"name": "run_command", "args": args}} if tool else {"text": text}), "text/event-stream")
         if path.endswith("/messages"):
             block = ({"type": "tool_use", "id": "toolu_" + os.urandom(6).hex(), "name": "Bash",
                       "input": {"command": "echo tool-says-hi", "description": "greet"}} if tool else {"type": "text", "text": text})
@@ -132,11 +141,18 @@ class World:
         with open(f"{self.dir}/grok/config.toml", "w") as f:
             f.write(f'[cli]\nauto_update = false\n[models]\ndefault = "stand-in"\n[model.stand-in]\nmodel = "stand-in"\n'
                     f'base_url = "{url}/v1"\napi_key = "none"\napi_backend = "responses"\n')
+        agy = f"{self.dir}/.gemini/antigravity-cli"
+        os.makedirs(f"{agy}/cache")
+        with open(f"{agy}/settings.json", "w") as f:
+            json.dump({"modelProvider": "gemini", "trustedWorkspaces": [self.work]}, f)
+        with open(f"{agy}/cache/onboarding.json", "w") as f:
+            json.dump({"consumerOnboardingComplete": True, "onboardingComplete": True}, f)
         keep = {k: os.environ[k] for k in ("PATH", "TMPDIR", "LANG", "USER") if k in os.environ}
         self.env = {**keep, "HOME": self.dir, "CLAUDE_CONFIG_DIR": f"{self.dir}/claude", "CODEX_HOME": f"{self.dir}/codex",
                     "GROK_HOME": f"{self.dir}/grok", "FERRY_HOME": f"{self.dir}/ferry", "ANTHROPIC_BASE_URL": url, "ANTHROPIC_API_KEY": "none",
                     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1", "GROK_TELEMETRY_ENABLED": "false", "DISABLE_TELEMETRY": "1", "DISABLE_ERROR_REPORTING": "1",
-                    # Grok looks up its own servers at start; nothing listens here, so it goes without.
+                    "GEMINI_API_KEY": "none", "GOOGLE_GEMINI_BASE_URL": url,
+                    # Grok and Antigravity look up their own servers at start; nothing listens here, so they go without.
                     "HTTPS_PROXY": "http://127.0.0.1:9", "NO_PROXY": "127.0.0.1"}
         self.git("init", "-q")
         self.git("commit", "-q", "--allow-empty", "-m", "first commit")
@@ -165,6 +181,11 @@ class World:
         # It also asks for titles and summaries.
         return self.sent("input", "You are Grok")
 
+    def agy(self, prompt, resume=None):
+        code, out, err = self.sh("agy", "--dangerously-skip-permissions", *(["--conversation", resume] if resume else []), "-p", prompt)
+        assert code == 0, f"agy failed: {out[-400:]} {err[-400:]}"
+        return self.sent("contents")
+
     def talk(self, agent, prompt, resume=None):
         return getattr(self, agent)(prompt, resume)
 
@@ -175,10 +196,13 @@ class World:
     def ferry(self, *args, ok=True):
         code, out, err = self.sh(FERRY, *args)
         assert (code == 0) == ok, f"ferry {args} exited {code}: {out} {err}"
-        found = re.search(r"Open it with: (?:codex resume|claude --resume|grok --resume) (\S+)", out)
+        found = re.search(r"Open it with: (?:codex resume|claude --resume|grok --resume|agy --conversation) (\S+)", out)
         return (found.group(1) if found else None), out + err
 
     def logs(self, agent):
+        if agent == "agy":
+            root = f"{self.dir}/.gemini/antigravity-cli/conversations"
+            return sorted(f"{root}/{f}" for f in (os.listdir(root) if os.path.exists(root) else []) if f.endswith(".db") and f[0] != ".")
         root = f"{self.dir}/{ {'claude': 'claude/projects', 'codex': 'codex/sessions', 'grok': 'grok/sessions'}[agent]}"
         files = [os.path.join(d, f) for d, _, fs in os.walk(root) for f in fs if f.endswith(".jsonl")]
         # Sub-agent logs live one level further down in Claude Code's folders.
@@ -187,11 +211,24 @@ class World:
 
 def sid(path):
     """The session id a log belongs to."""
+    if path.endswith(".db"):
+        return os.path.basename(path)[:-3]
     return os.path.basename(os.path.dirname(path)) if path.endswith("/updates.jsonl") else path[:-6][-36:]
 
 
+def content(path):
+    if not path.endswith(".db"):
+        return open(path, "rb").read()
+    # The file itself also changes when SQLite tidies up.
+    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        return b"".join(b"|%d %s" % row for row in db.execute("SELECT idx, step_payload FROM steps ORDER BY idx"))
+    finally:
+        db.close()
+
+
 def digest(path):
-    return hashlib.sha256(open(path, "rb").read()).hexdigest()
+    return hashlib.sha256(content(path)).hexdigest()
 
 
 def once(text, *words):
@@ -245,10 +282,10 @@ def round_trip(first, second):
         # Without --no-open ferry becomes the agent; a version request proves it without a terminal.
         code, out, err = w.sh(FERRY, agent, "--", "--version")
         assert code == 0 and re.search(r"\d+\.\d+\.\d+", out.splitlines()[-1]), f"{agent} did not open: {out} {err}"
-    size = [os.path.getsize(p) for p in w.logs(first) + w.logs(second)]
+    size = [digest(p) for p in w.logs(first) + w.logs(second)]
     b3, said = w.ferry(second, "--no-open")
     assert b3 == b and "Nothing new" in said, said
-    assert size == [os.path.getsize(p) for p in w.logs(first) + w.logs(second)], "an idle switch wrote something"
+    assert size == [digest(p) for p in w.logs(first) + w.logs(second)], "an idle switch wrote something"
     return w.name
 
 
@@ -450,7 +487,7 @@ class Serving:
         """Waits for `word` in `count` logs of `agent` and returns the newest one's session id."""
         end = time.time() + 20
         while time.time() < end:
-            found = [p for p in self.w.logs(agent) if word in open(p).read()]
+            found = [p for p in self.w.logs(agent) if word.encode() in content(p)]
             if len(found) == count:
                 return sid(max(found, key=os.path.getmtime))
             time.sleep(0.2)
@@ -485,9 +522,9 @@ def serving(first, second):
         once(text, "SAY-one", "SAY-two", "SAY-three", "SAY-four")
         in_order(text, "SAY-two", "SAY-three", "reply to SAY-three", "SAY-four")
         s.until(first, "SAY-four")
-        size = [(p, os.path.getsize(p)) for p in w.logs(first) + w.logs(second)]
+        size = [(p, digest(p)) for p in w.logs(first) + w.logs(second)]
         time.sleep(7)
-        assert size == [(p, os.path.getsize(p)) for p in w.logs(first) + w.logs(second)], "the server chases its own writes"
+        assert size == [(p, digest(p)) for p in w.logs(first) + w.logs(second)], "the server chases its own writes"
         code, _, err = w.sh(FERRY, "serve")
         assert code == 1 and "already running" in err, err
         w.git("commit", "-q", "--allow-empty", "-m", "commit made meanwhile")
@@ -564,32 +601,88 @@ def all_three():
     return w.name
 
 
-def serving_three():
-    """With three agents kept in line, a turn said in any of them reaches the other two, once."""
-    w = World("serve, three agents")
+def serving_all():
+    """With every agent kept in line, a turn said in any of them reaches the others, once."""
+    w = World("serve, every agent")
     with Serving(w, "--scripts") as s:
         w.claude("SAY-one")
-        ids = {"codex": s.until("codex", "SAY-one"), "grok": s.until("grok", "SAY-one")}
+        ids = {x: s.until(x, "SAY-one") for x in ("codex", "grok", "agy")}
         words = ["SAY-one"]
-        for agent, word in (("grok", "SAY-two"), ("codex", "SAY-three"), ("claude", "SAY-four"), ("grok", "SAY-five")):
+        for agent, word in (("grok", "SAY-two"), ("agy", "SAY-three"), ("claude", "SAY-four"), ("codex", "SAY-five"), ("agy", "SAY-six")):
             words.append(word)
             text = w.talk(agent, word, ids[agent])
             once(text, *words)
             in_order(text, *words)
-            for other in ("claude", "codex", "grok"):
+            for other in ("claude", "codex", "grok", "agy"):
                 if other != agent:
                     ids[other] = s.until(other, word)
-        size = [(p, os.path.getsize(p)) for x in ids for p in w.logs(x)]
+        size = [(p, digest(p)) for x in ids for p in w.logs(x)]
         time.sleep(7)
-        assert size == [(p, os.path.getsize(p)) for x in ids for p in w.logs(x)], "the server chases its own writes"
-    assert [len(w.logs(x)) for x in ("claude", "codex", "grok")] == [2, 1, 1], "extra sessions were left behind"
+        assert size == [(p, digest(p)) for x in ids for p in w.logs(x)], "the server chases its own writes"
+    assert [len(w.logs(x)) for x in ("claude", "codex", "grok", "agy")] == [2, 1, 1, 1], "extra sessions were left behind"
+    return w.name
+
+
+def all_four():
+    """Antigravity after the other three, and back to the first."""
+    w = World("four agents, by hand")
+    ids, words = {}, []
+    for agent, word in (("claude", "SAY-one"), ("codex", "SAY-two"), ("grok", "SAY-three"), ("agy", "SAY-four"), ("claude", "SAY-five"), ("agy", "SAY-six"), ("codex", "SAY-seven")):
+        words.append(word)
+        if len(words) > 1:
+            now, _ = w.ferry(agent, "--no-open")
+            assert ids.get(agent, now) == now, f"{agent} opened another session"
+            ids[agent] = now
+        text = w.talk(agent, word, ids.get(agent))
+        once(text, *words)
+        in_order(text, *words)
+    assert [len(w.logs(x)) for x in ("claude", "codex", "grok", "agy")] == [2, 1, 1, 1], "extra sessions were left behind"
+    return w.name
+
+
+def open_in_antigravity():
+    """Ferry waits for as long as any process has the conversation's database open, shown or not."""
+    w = World("conversation open in Antigravity")
+    w.claude("SAY-one")
+    b, _ = w.ferry("agy", "--no-open")
+    w.agy("SAY-two", b)
+    a, _ = w.ferry("claude", "--no-open")
+    w.claude("SAY-three", a)
+    [log] = w.logs("agy")
+    db = sqlite3.connect(log)
+    db.execute("SELECT count(*) FROM steps").fetchall()
+    before = digest(log)
+    _, said = w.ferry("agy", "--no-open", ok=False)
+    assert "close it there first" in said and digest(log) == before, said
+    db.close()
+    os.makedirs(f"{w.dir}/.gemini/antigravity-cli/presence", exist_ok=True)
+    with open(f"{w.dir}/.gemini/antigravity-cli/presence/{b}.lock", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        _, said = w.ferry("agy", "--no-open", ok=False)
+        assert "close it there first" in said and digest(log) == before, said
+    b2, _ = w.ferry("agy", "--no-open")
+    assert b2 == b
+    once(w.agy("SAY-four", b), "SAY-one", "SAY-two", "SAY-three", "SAY-four")
+    db = sqlite3.connect(log)
+    assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+    # The user goes back to before SAY-three, which Ferry had carried here.
+    [(at,)] = db.execute("SELECT idx FROM steps WHERE step_type = 14 AND instr(step_payload, 'SAY-three')").fetchall()
+    db.execute("DELETE FROM steps WHERE idx >= ?", (at,))
+    db.commit()
+    db.close()
+    w.agy("SAY-instead", b)
+    c, said = w.ferry("claude", "--no-open", "--session", b)
+    assert c != a, said
+    text = w.claude("SAY-last", c)
+    once(text, "SAY-one", "SAY-two", "SAY-instead", "SAY-last")
+    assert "SAY-three" not in text, "a turn the user took back was carried"
     return w.name
 
 
 def nothing_there():
     w = World("empty folder and empty session")
     _, said = w.ferry("codex", "--no-open", ok=False)
-    assert "no Claude Code or Grok Build session" in said, said
+    assert "no Claude Code, Grok Build or Antigravity session" in said, said
     w.claude("SAY-one")
     [real] = w.logs("claude")
     with open(os.path.join(os.path.dirname(real), "00000000-0000-4000-8000-000000000000.jsonl"), "w") as f:
@@ -597,15 +690,17 @@ def nothing_there():
     b, _ = w.ferry("codex", "--no-open")
     once(w.codex("SAY-two", b), "SAY-one")
     _, said = w.ferry("claude", "--no-open", "--session", "nope", ok=False)
-    assert "no Codex or Grok Build session nope" in said, said
+    assert "no Codex, Grok Build or Antigravity session nope" in said, said
     return w.name
 
 
 def main():
     cases = [lambda: round_trip("claude", "codex"), lambda: round_trip("codex", "claude"), lambda: round_trip("claude", "grok"),
-             lambda: round_trip("grok", "codex"), all_three, serving_three, both_moved,
+             lambda: round_trip("grok", "codex"), lambda: round_trip("claude", "agy"), lambda: round_trip("agy", "codex"), lambda: round_trip("agy", "grok"),
+             all_four, open_in_antigravity, all_three, serving_all, both_moved,
              lambda: compacted("claude", "codex"), lambda: compacted("codex", "claude"), still_open, nothing_there, killed_halfway, choosing,
-             lambda: serving("claude", "codex"), lambda: serving("codex", "claude"), lambda: serving("grok", "claude"), serving_politely]
+             lambda: serving("claude", "codex"), lambda: serving("codex", "claude"), lambda: serving("grok", "claude"),
+             lambda: serving("agy", "claude"), lambda: serving("codex", "agy"), serving_politely]
     failed = 0
     with ThreadPoolExecutor(6) as pool:
         for job in [pool.submit(c) for c in cases]:

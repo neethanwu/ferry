@@ -4,11 +4,16 @@
 namespace ferry.carry
 
 pub fn read(a: ferry.Agent, path: str, from: u64, tip: str) -> ferry.turn.Read needs { std.sys.Fs } fails { std.sys.IoError } {
-    match a { .Claude => ferry.claude.read(path, from, tip)?, .Codex => ferry.codex.read(path, from, tip)?, .Grok => ferry.grok.read(path, from)? }
+    match a { .Claude => ferry.claude.read(path, from, tip)?, .Codex => ferry.codex.read(path, from, tip)?, .Grok => ferry.grok.read(path, from)?, .Antigravity => ferry.antigravity.read(path, from, tip)? }
 }
 
 pub fn is_open(a: ferry.Agent, id: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
-    match a { .Claude => ferry.claude.is_open(id)?, .Codex => ferry.codex.is_open(id)?, .Grok => ferry.grok.is_open(id) }
+    match a { .Claude => ferry.claude.is_open(id)?, .Codex => ferry.codex.is_open(id)?, .Grok => ferry.grok.is_open(id), .Antigravity => ferry.antigravity.is_open(id)? }
+}
+
+/// How far the session goes, in the unit of its offsets: bytes of the log, or steps.
+fn size_of(a: ferry.Agent, path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if a is .Antigravity { ferry.antigravity.size_of(path)? } else { ferry.tail.size_of(path)? }
 }
 
 pub fn side(l: ferry.link.Link, id: str) -> ferry.link.Side { if l.a.id == id { l.a.clone() } else { l.b.clone() } }
@@ -89,7 +94,7 @@ pub fn search(l: ferry.link.Ledger, id: str, to: ferry.Agent, all: Vec<ferry.tur
             if s.agent != to || has(seen, s.id) || !has(near, s.id) { continue }
             seen.push(s.id.clone())
             if !std.sys.Fs.exists(s.path)? || rewound(l, s)? { continue }
-            let size = ferry.tail.size_of(s.path)?
+            let size = size_of(to, s.path)?
             let held = read(to, s.path, 0, "")?
             let now = ferry.link.Side { agent: to, id: s.id.clone(), path: s.path.clone(), offset: held.end, tip: held.tip.clone(), ours: s.ours, fed: s.fed, was: s.was.clone() }
             let hit: Option<Found> = if ferry.turn.place(held.items, all) is .Some(n) {
@@ -147,11 +152,15 @@ struct Draft {
     /// Grok's other two files.
     chat: std.bytes.Bytes
     summary: str
+    /// Antigravity's, in place of `bytes`.
+    steps: Vec<ferry.antigravity.Step>
+    cwd: str
+    title: str
 }
 
 fn made(agent: ferry.Agent, id: str, path: str, tip: str, was: str, move bytes: std.bytes.Bytes) -> Draft {
     let side = ferry.link.Side { agent, id: id.clone(), path: path.clone(), offset: bytes.len(), tip: tip.clone(), ours: true, fed: true, was: was.clone() }
-    Draft { side, bytes: move bytes, chat: std.bytes.Bytes.new(), summary: "" }
+    Draft { side, bytes: move bytes, chat: std.bytes.Bytes.new(), summary: "", steps: Vec.new(), cwd: "", title: "" }
 }
 
 /// A new session for `to` holding `items`. Codex keeps titles outside its sessions, so there it
@@ -184,6 +193,16 @@ fn create(to: ferry.Agent, cwd: str, title: str, was: str, items: Vec<ferry.turn
             d.summary = ferry.grok.summary(id, cwd, title, items.len(), at)
             d
         }
+        .Antigravity => {
+            let id = std.Uuid.v4()?.text()
+            let steps = ferry.antigravity.write(items, text, at)
+            let d = made(to, id, ferry.antigravity.path_of(id), ferry.antigravity.tip_of(steps, 0), was, std.bytes.Bytes.new())
+            d.side.offset = steps.len()
+            d.steps = move steps
+            d.cwd = cwd.clone()
+            d.title = title.clone()
+            d
+        }
     }
 }
 
@@ -207,12 +226,12 @@ fn adopt(cwd: str, s: ferry.link.Side, size: u64, items: Vec<ferry.turn.Item>, t
             out.push_bytes(ferry.codex.write(id, ferry.codex.ordinal_after(out.view_of()), items, text, at)?.view_of())
             made(.Codex, id, ferry.codex.path_for(id, at), "", s.id, move out)
         }
-        .Grok => {
-            // A Grok session is many files that refer to each other, so its turns are written anew.
-            let whole = ferry.grok.read(s.path, 0)?.items
+        // What else these keep for a session refers to its id, so its turns are written anew.
+        .Grok | .Antigravity => {
+            let whole = read(s.agent, s.path, 0, "")?.items
             let title = continued(s, whole)?
             for it in items { whole.push(it.clone()) }
-            create(.Grok, cwd, title, s.id, ferry.turn.trim(rest(whole, ferry.turn.fit(whole, BUDGET))), text)?
+            create(s.agent, cwd, title, s.id, ferry.turn.trim(rest(whole, ferry.turn.fit(whole, BUDGET))), text)?
         }
     }
 }
@@ -240,6 +259,12 @@ fn extend(cwd: str, s: ferry.link.Side, size: u64, items: Vec<ferry.turn.Item>, 
 fn add(cwd: str, s: ferry.link.Side, size: u64, items: Vec<ferry.turn.Item>, text: str) -> Option<ferry.link.Side>
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.os.Errno } {
     let at = now()
+    if s.agent is .Antigravity {
+        let steps = ferry.antigravity.write(items, text, at)
+        if is_open(s.agent, s.id)? || !ferry.antigravity.add(s.path, size, steps)? { return .None }
+        let last = ferry.antigravity.tip_of(steps, size)
+        return .Some(ferry.link.Side { agent: s.agent, id: s.id.clone(), path: s.path.clone(), offset: size + steps.len(), tip: if last.len > 0 { last } else { s.tip.clone() }, ours: true, fed: true, was: s.was.clone() })
+    }
     let out = std.bytes.Bytes.new()
     let chat = std.bytes.Bytes.new()
     let tip = match s.agent {
@@ -254,6 +279,7 @@ fn add(cwd: str, s: ferry.link.Side, size: u64, items: Vec<ferry.turn.Item>, tex
             chat = move pages.chat
             ""
         }
+        .Antigravity => "",
     }
     if ferry.tail.size_of(s.path)? != size || (!(s.agent is .Codex) && is_open(s.agent, s.id)?) { return .None }
     if s.agent is .Grok { ferry.grok.add_chat(s.path, size, chat.view_of())? }
@@ -312,7 +338,7 @@ pub fn carry(from: ferry.Agent, to: ferry.Agent, cwd: str, source: ferry.Session
             let new = read(from, source.path, was.offset, was.tip)?
             if new.items.len() == 0 && !new.rewound { return idle(trip, ledger, k)? }
             // Taken before the read, so turns added after it are noticed.
-            let size = ferry.tail.size_of(theirs.path)?
+            let size = size_of(to, theirs.path)?
             let moved = read(to, theirs.path, theirs.offset, theirs.tip)?
             // Turns on both sides that the ledger does not know: they came through a third agent, or
             // Ferry was killed after adding them.
@@ -403,7 +429,7 @@ fn idle(t: Trip, ledger: ferry.link.Ledger, k: u64) -> Done
     let done = Done { id: theirs.id.clone(), said: "Nothing new in ${ferry.title(t.from)}; opening the same ${ferry.title(t.to)} session.", note: "", moved: false }
     if !t.by_hand || link.told { return done }
     let git = ferry.git.describe(t.cwd, link.head)
-    let size = ferry.tail.size_of(theirs.path)?
+    let size = size_of(t.to, theirs.path)?
     let moved = read(t.to, theirs.path, theirs.offset, theirs.tip)?
     if git.len > 0 && theirs.ours && moved.items.len() == 0 && !moved.rewound {
         let text = "[ferry] The user switched here from ${ferry.title(t.from)}.\n$git"
@@ -420,10 +446,11 @@ fn idle(t: Trip, ledger: ferry.link.Ledger, k: u64) -> Done
 
 /// Records a new session, then writes it. A session on disk that the ledger does not name would pass
 /// for one the user started; the other way round it is simply made again.
-fn publish(mut ledger: ferry.link.Ledger, link: ferry.link.Link, d: Draft) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+fn publish(mut ledger: ferry.link.Ledger, link: ferry.link.Link, d: Draft) needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.os.Errno } {
     ledger.links.push(link.clone())
     ferry.link.save(ledger)?
     if d.side.agent is .Grok { return ferry.grok.store(d.side.path, d.bytes.view_of(), d.chat.view_of(), std.bytes.of_str(d.summary))? }
+    if d.side.agent is .Antigravity { return ferry.antigravity.store(d.side.id, d.cwd, d.title, d.steps, now())? }
     std.sys.Fs.make_dir_all(std.path.parent(d.side.path) ?? ".")?
     std.sys.Fs.write_atomic(d.side.path, d.bytes.view_of())?
 }

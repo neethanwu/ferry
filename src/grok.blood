@@ -51,19 +51,7 @@ fn folder_of(cwd: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } fails { 
     .None
 }
 
-/// `s` with every byte but letters, digits and `-_.~` written as `%XX`.
-fn encoded(s: str) -> str {
-    let hex = "0123456789ABCDEF"
-    let out: str = ""
-    for i in 0..s.len {
-        let b = std.text.byte(s, i)
-        if std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '~' { out.push_byte(b); continue }
-        out.push("%")
-        out.push_byte(std.text.byte(hex, (b / 16).to_u64()))
-        out.push_byte(std.text.byte(hex, (b % 16).to_u64()))
-    }
-    out
-}
+fn encoded(cwd: str) -> str { ferry.percent(cwd, "-_.~") }
 
 fn summary_of(path: str) -> str { "${std.path.parent(path) ?? "."}/summary.json" }
 fn chat_of(path: str) -> str { "${std.path.parent(path) ?? "."}/chat_history.jsonl" }

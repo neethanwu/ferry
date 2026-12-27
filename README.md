@@ -4,8 +4,8 @@ Continue one coding-agent conversation in another agent, in the same folder.
 
 Talk to Claude Code, run `ferry codex`, and Codex opens with the conversation already there. Work in
 Codex, run `ferry claude`, and you are back in Claude Code with what happened in between. `ferry grok`
-does the same for Grok Build. Each trip adds only the new turns, and a conversation can go through all
-three in any order.
+and `ferry agy` do the same for Grok Build and Antigravity CLI. Each trip adds only the new turns, and a
+conversation can go through all four in any order.
 
 ```
 $ ferry codex
@@ -15,8 +15,8 @@ $ ferry claude
 Added 3 turns from Codex to the Claude Code session.
 ```
 
-Ferry is early software. It is tested with Claude Code 2.1.358, Codex 0.177.3 and Grok Build 1.0.70 on
-macOS. All three store sessions in private formats that can change in any release.
+Ferry is early software. It is tested with Claude Code 2.1.358, Codex 0.177.3, Grok Build 1.0.70 and
+Antigravity CLI 1.6.4 on macOS. All four store sessions in private formats that can change in any release.
 
 ## Use
 
@@ -24,6 +24,7 @@ macOS. All three store sessions in private formats that can change in any releas
 ferry claude [--session ID] [--no-open] [-- ARGS]
 ferry codex  [--session ID] [--no-open] [-- ARGS]
 ferry grok   [--session ID] [--no-open] [-- ARGS]
+ferry agy    [--session ID] [--no-open] [-- ARGS]
 ferry serve  [--scripts] [AGENT...]
 ferry status
 ```
@@ -45,7 +46,7 @@ If the current folder has one conversation, Ferry opens it. If it has several, y
    ↑↓ choose   enter continue   esc cancel
 ```
 
-Conversations of the other two agents are listed together, and one that went through both is listed
+Conversations of all the other agents are listed together, and one that went through several is listed
 once. The newest is selected, so Enter alone is usually enough. `--session ID` skips the list, and `ferry
 status` shows the IDs. Without a terminal, as in a script, Ferry takes the newest.
 
@@ -55,12 +56,13 @@ Close the session in the agent you are switching to; the one you are leaving can
 
 `ferry serve` watches the agents you have installed and carries every finished turn to the others, in
 every folder, until you stop it. Each conversation then shows up in every agent's own session list, so
-`claude --resume`, `codex resume` or `grok --resume` picks it up without Ferry. When it starts, it also
-carries the conversations of the last 24 hours. To leave an agent out, name the ones you want: `ferry
-serve claude codex`.
+`claude --resume`, `codex resume`, `grok --resume` or `/resume` in `agy` picks it up without Ferry. When
+it starts, it also carries the conversations of the last 24 hours. To leave an agent out, name the ones
+you want: `ferry serve claude codex`.
 
 - A session you have open is not written to. Its new turns arrive after you close it.
-- Sessions started by `claude -p`, `codex exec` and `grok -p` are left out unless you pass `--scripts`.
+- Sessions started by `claude -p`, `codex exec`, `grok -p` and `agy -p` are left out unless you pass
+  `--scripts`.
 - Only text is copied, at most about 600 KB of it per conversation and agent.
 - It can be killed at any time. The next run finishes what was left.
 - The note about branch and commits is added when you switch with a command like `ferry codex`,
@@ -72,8 +74,8 @@ serve claude codex`.
   left out and the agent is told so.
 - Tool calls and their results, as native records. The latest 40 keep up to 16 KB each, older ones 1 KB.
 - After a compaction, what the agent itself still had: Claude Code's summary and the messages it kept,
-  or the messages Codex retained. Codex's own summary is encrypted and cannot be read. Grok Build keeps
-  the whole conversation on disk, so all of it is carried.
+  or the messages Codex retained. Codex's own summary is encrypted and cannot be read. Grok Build and
+  Antigravity keep the whole conversation on disk, so all of it is carried.
 - A short note for the model, hidden in the transcript view: where the turns came from, the path of the
   full log, the branch, commits since the last switch and uncommitted files.
 
@@ -82,7 +84,7 @@ Not carried: images and attached files, reasoning, and sub-agent transcripts.
 ## What Ferry does to your files
 
 - Sessions you started are only read. The first time a conversation comes back to its original agent,
-  Ferry continues it in a copy. In Claude Code and Grok Build the copy is titled "Continued: ...".
+  Ferry continues it in a copy. Everywhere but in Codex the copy is titled "Continued: ...".
 - Ferry adds to sessions it created, and only at the end.
 - If both sides got new turns since the last switch, nothing is merged. The one you are leaving
   continues in a new session and the other stays as it was.
@@ -90,6 +92,9 @@ Not carried: images and attached files, reasoning, and sub-agent transcripts.
   open a session in the same instant, it may miss the turns being added; Ferry notices and continues
   in a new session. Grok Build has none either, and there Ferry cannot tell: for a fraction of a second
   while `ferry serve` adds to a session you are opening, Grok may show turns its model has not seen.
+- Antigravity keeps each conversation in a SQLite database. Ferry locks it while it adds turns, and
+  Antigravity waits for that. It holds on to a conversation until you quit, even after you moved to
+  another one, so quit `agy` rather than only leaving the conversation.
 - Links between sessions are kept in `~/.ferry/links.json`: ids, paths, offsets and a commit id, no
   conversation text.
 - Ferry makes no network requests. The agent you open sends the carried conversation to its own
@@ -110,9 +115,9 @@ blood test
 python3 tests/replay.py
 ```
 
-`tests/replay.py` drives the real `claude`, `codex` and `grok` programs through round trips against a local
-stand-in for their APIs. It uses empty temporary homes, so it needs no account and does not touch your
-sessions. Run it whenever either program updates.
+`tests/replay.py` drives the real `claude`, `codex`, `grok` and `agy` programs through round trips
+against a local stand-in for their APIs. It uses empty temporary homes, so it needs no account and does
+not touch your sessions. Run it whenever one of them updates.
 
 `spec/Sync.tla` is a TLA+ model of how Ferry keeps sessions in line while the user, the agents and
 Ferry itself act in any order. It checks that originals are never written to, that every turn
