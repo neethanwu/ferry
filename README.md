@@ -1,6 +1,30 @@
-# Ferry
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/readme/wordmark-dark.svg">
+    <img src=".github/readme/wordmark.svg" alt="ferry" width="220">
+  </picture>
+</p>
 
-Continue one coding-agent conversation in another agent, in the same folder.
+<p align="center">
+  <b>Switch agents, keep the conversation.</b><br>
+  Continue one coding-agent conversation in another agent, in the same folder.
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-00B83D"></a>
+  <img alt="macOS 15 or later" src="https://img.shields.io/badge/macOS-15%2B-0C0E0D?logo=apple&logoColor=white">
+  <img alt="Apple silicon" src="https://img.shields.io/badge/Apple-silicon-0C0E0D">
+  <img alt="Built with Blood" src="https://img.shields.io/badge/built%20with-Blood-0C0E0D">
+  <img alt="No account, no network requests" src="https://img.shields.io/badge/no%20account-no%20network%20requests-0C0E0D">
+</p>
+
+<p align="center">
+  <img src=".github/readme/hero.webp" width="600" alt="A conversation in Claude Code is carried to Codex with ferry codex. Codex adds a turn, and ferry claude brings only that turn back.">
+</p>
+
+<p align="center">
+  <a href="https://neethanwu.com/ferry">Website</a> · <a href="#install">Install</a> · <a href="#use">Use</a> · <a href="#what-ferry-does-to-your-files">Your files</a> · <a href="CONTRIBUTING.md">Contributing</a>
+</p>
 
 Talk to Claude Code, run `ferry codex`, and Codex opens with the conversation already there. Work in
 Codex, run `ferry claude`, and you are back in Claude Code with what happened in between. `ferry grok`
@@ -15,8 +39,25 @@ $ ferry claude
 Added 3 turns from Codex to the Claude Code session.
 ```
 
-Ferry is early software. It is tested with Claude Code 2.1.358, Codex 0.177.3, Grok Build 1.0.70 and
+ferry is early software. It is tested with Claude Code 2.1.358, Codex 0.177.3, Grok Build 1.0.70 and
 Antigravity CLI 1.6.4 on macOS. All four store sessions in private formats that can change in any release.
+
+## Install
+
+You need a Mac with Apple silicon, macOS 15 or later and Xcode's command line tools
+(`xcode-select --install`). ferry is built from source with [Blood](https://blood-lang.org) 0.0.24:
+
+```sh
+curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.24/tools/install/install.sh
+sh install.sh --version 0.0.24
+export PATH="$HOME/.blood/bin:$PATH"
+
+git clone https://github.com/neethanwu/ferry.git && cd ferry
+blood build ferry.main -o build/ferry
+```
+
+Then put `build/ferry` in a folder on your `PATH`. It is one file and needs nothing else to run, Blood
+included. Blood also runs on Linux, but ferry has not been tried there.
 
 ## Use
 
@@ -29,7 +70,7 @@ ferry serve  [--scripts] [AGENT...]
 ferry status
 ```
 
-If the current folder has one conversation, Ferry opens it. If it has several, you choose:
+If the current folder has one conversation, ferry opens it. If it has several, you choose:
 
 ```
  Continue in Codex                                               3 conversations here
@@ -48,7 +89,7 @@ If the current folder has one conversation, Ferry opens it. If it has several, y
 
 Conversations of all the other agents are listed together, and one that went through several is listed
 once. The newest is selected, so Enter alone is usually enough. `--session ID` skips the list, and `ferry
-status` shows the IDs. Without a terminal, as in a script, Ferry takes the newest.
+status` shows the IDs. Without a terminal, as in a script, ferry takes the newest.
 
 Close the session in the agent you are switching to; the one you are leaving can stay open.
 
@@ -56,7 +97,7 @@ Close the session in the agent you are switching to; the one you are leaving can
 
 `ferry serve` watches the agents you have installed and carries every finished turn to the others, in
 every folder, until you stop it. Each conversation then shows up in every agent's own session list, so
-`claude --resume`, `codex resume`, `grok --resume` or `/resume` in `agy` picks it up without Ferry. When
+`claude --resume`, `codex resume`, `grok --resume` or `/resume` in `agy` picks it up without ferry. When
 it starts, it also carries the conversations of the last 24 hours. To leave an agent out, name the ones
 you want: `ferry serve claude codex`.
 
@@ -81,32 +122,34 @@ you want: `ferry serve claude codex`.
 
 Not carried: images and attached files, reasoning, and sub-agent transcripts.
 
-## What Ferry does to your files
+## What ferry does to your files
 
 - Sessions you started are only read. The first time a conversation comes back to its original agent,
-  Ferry continues it in a copy. Everywhere but in Codex the copy is titled "Continued: ...".
-- Ferry adds to sessions it created, and only at the end.
+  ferry continues it in a copy. Everywhere but in Codex the copy is titled "Continued: ...".
+- ferry adds to sessions it created, and only at the end.
 - If both sides got new turns since the last switch, nothing is merged. The one you are leaving
   continues in a new session and the other stays as it was.
-- Ferry holds Codex's own lock while it adds to a Codex session. Claude Code has no such lock. If you
-  open a session in the same instant, it may miss the turns being added; Ferry notices and continues
-  in a new session. Grok Build has none either, and there Ferry cannot tell: for a fraction of a second
+- ferry holds Codex's own lock while it adds to a Codex session. Claude Code has no such lock. If you
+  open a session in the same instant, it may miss the turns being added; ferry notices and continues
+  in a new session. Grok Build has none either, and there ferry cannot tell: for a fraction of a second
   while `ferry serve` adds to a session you are opening, Grok may show turns its model has not seen.
-- Antigravity keeps each conversation in a SQLite database. Ferry locks it while it adds turns, and
+- Antigravity keeps each conversation in a SQLite database. ferry locks it while it adds turns, and
   Antigravity waits for that. It holds on to a conversation until you quit, even after you moved to
   another one, so quit `agy` rather than only leaving the conversation.
 - Links between sessions are kept in `~/.ferry/links.json`: ids, paths, offsets and a commit id, no
   conversation text.
-- Ferry makes no network requests. The agent you open sends the carried conversation to its own
+- ferry makes no network requests. The agent you open sends the carried conversation to its own
   provider, as it does with any session.
 
-## Build
+## Why Blood
 
-Ferry is written in [Blood](https://blood-lang.org) 0.0.24 and needs Clang 16 or newer.
+Blood came out in December 2026. It suits ferry because a function's signature says whether it touches
+files, the clock or other programs, so the tests can hand it a disk that exists only in memory; and
+because a failure nobody handles does not compile. The result is one 6 MB program.
 
-```
-blood build ferry.main -o build/ferry
-```
+It is also early pre-alpha, and its makers say not to use it in production. ferry pins one exact version
+in `package.blood`, uses none of Blood's own cryptography, and is replayed against the real agents, not
+only tested in Blood. ferry is not affiliated with Blood, or with the makers of the agents it works with.
 
 ## Test
 
@@ -119,8 +162,8 @@ python3 tests/replay.py
 against a local stand-in for their APIs. It uses empty temporary homes, so it needs no account and does
 not touch your sessions. Run it whenever one of them updates.
 
-`spec/Sync.tla` is a TLA+ model of how Ferry keeps sessions in line while the user, the agents and
-Ferry itself act in any order. It checks that originals are never written to, that every turn
+`spec/Sync.tla` is a TLA+ model of how ferry keeps sessions in line while the user, the agents and
+ferry itself act in any order. It checks that originals are never written to, that every turn
 follows the conversation it was said in, and that no turn is left behind. Run it when you change
 `src/carry.blood`, with [tla2tools.jar](https://github.com/tlaplus/tlaplus/releases) 1.8.0:
 
@@ -130,6 +173,11 @@ java -cp tla2tools.jar tlc2.TLC -config Sync.cfg Sync.tla
 java -cp tla2tools.jar tlc2.TLC -config Three.cfg Sync.tla
 java -cp tla2tools.jar tlc2.TLC -config Rest.cfg Sync.tla
 ```
+
+## Contributing
+
+Bug reports and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) says how to build, what
+ferry promises and how to add an agent.
 
 ## License
 

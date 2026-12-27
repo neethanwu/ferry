@@ -1,0 +1,46 @@
+name: Something isn't working
+description: Report a bug in ferry
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Please don't attach session files. They hold your whole conversation.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we make it happen again?
+      description: Which agent you started in, the command you ran, and whether `ferry serve` was running.
+    validations:
+      required: true
+  - type: input
+    id: ferry
+    attributes:
+      label: ferry version
+      description: Run `ferry --version`.
+    validations:
+      required: true
+  - type: input
+    id: agents
+    attributes:
+      label: Agents and their versions
+      placeholder: Claude Code 2.1.358, Codex 0.177.3
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version
+      placeholder: "15.2"
+    validations:
+      required: true
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: The output of `ferry status` helps. It shows titles and folders, so remove what is private.

@@ -1,0 +1,38 @@
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+# Pull requests run other people's code: read access only, and no secrets in this file.
+permissions:
+  contents: read
+
+# A newer push to a pull request replaces the run before it.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      # The version pinned in package.blood, with the installer of that same version.
+      - name: Install Blood
+        run: |
+          version=$(sed -n 's/^ *toolchain: "\(.*\)"/\1/p' package.blood)
+          curl -fsSL "https://github.com/anomalyco/blood/raw/v$version/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$version"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood check
+      - run: blood test
+      - run: blood build ferry.main -o build/ferry
+      - name: The versions agree
+        run: |
+          version=$(sed -n 's/^ *version: "\(.*\)"/\1/p' package.blood)
+          test "$(build/ferry --version)" = "ferry $version"
+          case "$GITHUB_REF" in refs/tags/*) test "$GITHUB_REF_NAME" = "v$version" ;; esac
