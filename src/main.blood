@@ -17,6 +17,7 @@ usage:
   ferry serve [--scripts] [AGENT...] the background in this terminal, until Ctrl-C
   ferry status                       list this folder's conversations and where they are
   ferry update                       install the latest version
+  ferry uninstall [--yes]            remove ferry and everything it set up; conversations stay
 
 options:
   --session ID   carry this session instead of choosing from a list
@@ -332,6 +333,34 @@ fn news() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.s
     ferry.update.look_later()
 }
 
+/// Whether the user answers yes.
+fn agrees(question: str) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$question [y/N] ")?
+    let got = std.bytes.Bytes.new()
+    std.sys.Stdio.read_in(mut got)?
+    let v = got.view_of()
+    v.len > 0 && (v[0] == 'y' || v[0] == 'Y')
+}
+
+fn uninstall(a: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Stop } {
+    let yes = a.len() == 2 && a[1] == "--yes"
+    if a.len() > 1 && !yes { fail Stop { why: "unknown option ${a[1]}; see ferry --help", on: "" } }
+    let p = ferry.uninstall.plan(std.sys.Process.self_path()?)?
+    if !p.background && p.dir is .None && p.program is .None {
+        std.sys.Stdio.write_out("There is nothing to remove but this program, which was built from source.\n")?
+        return 0
+    }
+    std.sys.Stdio.write_out(ferry.uninstall.say(p))?
+    if !yes {
+        if !asks() { fail Stop { why: "nothing was removed; confirm with ferry uninstall --yes", on: "" } }
+        if !agrees("Remove ferry?")? { std.sys.Stdio.write_out("Nothing was removed.\n")?; return 1 }
+    }
+    ferry.uninstall.remove(p)?
+    std.sys.Stdio.write_out("ferry is removed.\n")?
+    0
+}
+
 fn run(a: Vec<str>) -> u8
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.ProcSys, Folder, std.sys.Random, std.sys.Clock, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys }
     fails { std.sys.IoError, std.os.Errno, std.Malformed, std.json.Bad, Stop } {
@@ -345,6 +374,7 @@ fn run(a: Vec<str>) -> u8
     if verb == "on" { on(a)?; return 0 }
     if verb == "off" { off(a)?; return 0 }
     if verb == "settings" { screen(false)?; return 0 }
+    if verb == "uninstall" { return uninstall(a)? }
     if verb == "look" { ferry.update.look()?; return 0 }
     if verb == "update" {
         std.sys.Stdio.write_out(match ferry.update.now()? { .Some(v) => "ferry $v is installed.\n", .None => "ferry $VERSION is the latest.\n" })?

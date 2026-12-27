@@ -51,7 +51,8 @@ curl -fsSL https://github.com/neethanwu/ferry/raw/main/install.sh | sh
 ```
 
 This puts one program, `ferry`, in `/usr/local/bin` or `~/.local/bin` and changes nothing in your agents.
-To remove ferry, run `ferry off` and delete the program and `~/.ferry`.
+To remove it, run `ferry uninstall`: the background, the settings, the PATH line and the program all go, and
+your conversations stay.
 
 Releases are built from their tag by [GitHub Actions](.github/workflows/ci.yml) and are not notarized by
 Apple. To build ferry yourself, see [CONTRIBUTING.md](CONTRIBUTING.md#build-and-test).

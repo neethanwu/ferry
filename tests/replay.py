@@ -730,6 +730,65 @@ def updating():
     return w.name
 
 
+def removed():
+    """Uninstalling leaves the home as it was before, but for the conversations."""
+    w = World("uninstalled")
+    del w.env["FERRY_HOME"]
+    w.env["HOME"] = home = f"{w.dir}/user"
+    rc = "alias a=b\n"
+    os.makedirs(f"{home}/dotfiles")
+    with open(f"{home}/dotfiles/zshrc", "w") as f:
+        f.write(rc)
+    os.chmod(f"{home}/dotfiles/zshrc", 0o640)
+    os.symlink("dotfiles/zshrc", f"{home}/.zshrc")
+    os.makedirs(f"{w.dir}/bin")
+    with open(f"{w.dir}/bin/launchctl", "w") as f:
+        f.write(LAUNCHCTL)
+    os.chmod(f"{w.dir}/bin/launchctl", 0o755)
+    w.env["PATH"] = f"{w.dir}/bin:{w.env['PATH']}"
+
+    def files():
+        return {os.path.relpath(os.path.join(d, n), home) for d, _, names in os.walk(home) for n in names}
+
+    release = f"{w.dir}/release"
+    os.makedirs(release)
+    shutil.copy(FERRY, f"{release}/ferry")
+    name = "ferry-macos-arm64.tar.gz"
+    subprocess.run(f"tar -czf {name} ferry && shasum -a 256 {name} > {name}.sha256", shell=True, cwd=release, check=True)
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    mine = f"{home}/.local/bin/ferry"
+
+    def install():
+        env = {**w.env, "SHELL": "/bin/zsh", "FERRY_RELEASES": f"file://{release}", "FERRY_BIN_DIR": os.path.dirname(mine)}
+        subprocess.run(["/bin/sh", f"{root}/install.sh"], env=env, check=True, capture_output=True)
+
+    w.claude("SAY-one")
+    before = files()
+    install()
+    try:
+        code, out, err = w.sh(mine, "on", "--scripts", "claude", "codex")
+        assert code == 0, err
+        end = time.time() + 20
+        while time.time() < end and not w.logs("codex"):
+            time.sleep(0.2)
+        # A program someone else put there needs the PATH line.
+        open(f"{home}/.local/bin/other", "w").close()
+        code, out = asked(w, [(b"[y/N]", b"n\n")], "uninstall", program=mine)
+        assert code == 1 and "Nothing was removed" in out and "other programs in it" in out and os.path.exists(mine), out
+        os.remove(f"{home}/.local/bin/other")
+        assert w.sh(mine, "uninstall")[0] != 0 and os.path.exists(mine), "removed without asking"
+    finally:
+        code, out = asked(w, [(b"[y/N]", b"y\n")], "uninstall", program=mine)
+    assert code == 0 and "ferry is removed" in out, out
+    # Only what belongs to the agents may be new.
+    left = {f for f in files() - before if not f.startswith((".claude", ".codex", ".grok", ".gemini"))}
+    assert not left and not os.path.exists(f"{home}/.ferry") and not os.path.exists(f"{w.dir}/bin/launchd.pid"), left
+    assert os.path.islink(f"{home}/.zshrc") and open(f"{home}/.zshrc").read() == rc
+    assert os.stat(f"{home}/.zshrc").st_mode & 0o777 == 0o640
+    assert w.logs("codex") and w.logs("claude"), "a conversation was removed"
+    return w.name
+
+
 def killed_halfway():
     """Ferry stopped between its two writes: the next run finishes the job without a trace."""
     w = World("killed halfway")
@@ -991,7 +1050,7 @@ def main():
     cases = [lambda: round_trip("claude", "codex"), lambda: round_trip("codex", "claude"), lambda: round_trip("claude", "grok"),
              lambda: round_trip("grok", "codex"), lambda: round_trip("claude", "agy"), lambda: round_trip("agy", "codex"), lambda: round_trip("agy", "grok"),
              all_four, open_in_antigravity, all_three, serving_all, both_moved,
-             lambda: compacted("claude", "codex"), lambda: compacted("codex", "claude"), still_open, nothing_there, killed_halfway, choosing, asking, in_the_background, chosen, screen, updating,
+             lambda: compacted("claude", "codex"), lambda: compacted("codex", "claude"), still_open, nothing_there, killed_halfway, choosing, asking, in_the_background, chosen, screen, updating, removed,
              lambda: serving("claude", "codex"), lambda: serving("codex", "claude"), lambda: serving("grok", "claude"),
              lambda: serving("agy", "claude"), lambda: serving("codex", "agy"), serving_politely]
     failed = 0

@@ -66,6 +66,8 @@ Changes need to keep these true:
 - An agent's own index or settings are never written.
 - ferry keeps no conversation text of its own and sends nothing about the user anywhere. Its only request asks
   GitHub for the latest version, and the user can turn that off.
+- `ferry uninstall` leaves nothing behind but conversations. Whatever writes outside `~/.ferry` is undone in
+  `src/uninstall.blood`, and the replay run compares the home before and after.
 - An agent that is off gets no conversation the user did not take there.
 
 ## Adding an agent

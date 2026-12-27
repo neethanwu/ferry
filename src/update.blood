@@ -41,7 +41,7 @@ fn wanted() -> ferry.settings.Updates needs { std.sys.Fs, std.sys.Env } {
 }
 
 /// A build from the source folder is not replaced.
-fn built(exe: str) -> bool { exe.ends_with("/build/ferry") }
+pub fn built(exe: str) -> bool { exe.ends_with("/build/ferry") }
 
 /// The newer version there is, as of the last look.
 pub fn news() -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
