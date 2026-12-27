@@ -44,7 +44,15 @@ Antigravity CLI 1.6.4 on macOS. All four store sessions in private formats that 
 
 ## Install
 
-You need a Mac with Apple silicon and macOS 15 or later.
+You need a Mac with Apple silicon and macOS 15 or later. Paste this to your agent, and it installs ferry:
+
+```text
+Install ferry on this Mac so I can carry our conversations between coding agents. Run this outside your sandbox, if you have one:
+curl -fsSL https://github.com/neethanwu/ferry/raw/main/install.sh | sh
+Then show me what ferry status says in this folder, and tell me how to continue in another agent. Don't start its background mode, I'll decide on that myself. Source: https://github.com/neethanwu/ferry
+```
+
+Or run it in a terminal:
 
 ```sh
 curl -fsSL https://github.com/neethanwu/ferry/raw/main/install.sh | sh
