@@ -74,8 +74,8 @@ fn rows(s: State) -> Vec<Row> {
     if s.chosen { for i in 0..s.folders.len() { out.push(.Folder { i }) } }
     out.push(.Scripts)
     out.push(.Open)
-    for a in s.have { out.push(.App { agent: a }) }
     out.push(.Updates)
+    for a in s.have { out.push(.App { agent: a }) }
     out
 }
 
@@ -150,6 +150,8 @@ pub fn draw(mut s: State, mut v: tui.View<ferry.pick.Msg>) {
         v.text("")
         let all = rows(s)
         for k in 0..all.len() {
+            // Where ferry opens a conversation has nothing to do with the background, so it stands apart.
+            if all[k] is .App { .. } && !(all[k - 1] is .App { .. }) { v.text("  When you run ferry") }
             let left: str = ""
             let value: str = ""
             let more: str = ""
@@ -165,7 +167,9 @@ pub fn draw(mut s: State, mut v: tui.View<ferry.pick.Msg>) {
                     else if !l.on { value = "only conversations you take there"; dim = true }
                     else {
                         let w = earlier(l)
-                        value = if w.len > 0 { "‹ $w ›" } else { "every conversation" }
+                        // The program and the app share their sessions, so there is nothing to choose.
+                        let both = s.have.contains(l.agent)
+                        value = if w.len > 0 { "‹ $w ›${if both { "  CLI and app" } else { "" }}" } else { "every conversation${if both { ", CLI and app" } else { "" }}" }
                         let n = ferry.settings.count(s.talks, set, l.agent)
                         if s.on && n > 0 { more = "$n to bring" }
                     }
@@ -174,7 +178,7 @@ pub fn draw(mut s: State, mut v: tui.View<ferry.pick.Msg>) {
                 .Folder { i } => { left = "  ${if s.picked[i] { "[x]" } else { "[ ]" }} ${ferry.tilde(s.folders[i], s.home)}" }
                 .Scripts => { left = "Sessions of scripts"; value = if s.scripts { "‹ included ›" } else { "‹ left out ›" } }
                 .Open => { left = "Open conversations"; value = if s.open { "‹ get new turns too ›" } else { "‹ left alone ›" } }
-                .App { agent } => { left = "${ferry.title(agent)} opens in"; value = if s.apps.contains(agent) { "‹ the ${ferry.app.title(agent)} app ›" } else { "‹ the terminal ›" } }
+                .App { agent } => { left = "  ${ferry.title(agent)} opens"; value = if s.apps.contains(agent) { "‹ always in the ${ferry.app.title(agent)} app ›" } else { "‹ where you are ›" } }
                 .Updates => { left = "New versions"; value = match s.updates { .Tell => "‹ tell me ›", .Install => "‹ install ›", .Never => "‹ do not look ›" } }
             }
             let here = k == s.at
@@ -208,10 +212,10 @@ fn help(s: State) -> str {
         .Folder { .. } => "With everything below it.",
         .Scripts => "Sessions started by claude -p, codex exec, grok -p and agy -p.",
         .Open => if s.open { "The model gets them with your next message there. Adds a hook to the agents' settings." } else { "They get new turns once they are closed and opened again." }
-        .App { agent } => "Where ferry ${ferry.verb(agent)} takes you. For one time: --app or --terminal.",
+        .App { agent } => if s.apps.contains(agent) { "For one time in the terminal: ferry ${ferry.verb(agent)} --terminal." } else { "From the terminal the terminal, from an app the app. For one time: --app." }
         .Updates => "Asks GitHub once a day. Nothing about you or your conversations is sent.",
     }
 }
 
 /// Lines the screen needs at most.
-pub fn height(s: State) -> u64 { 2 + 9 + s.have.len() + s.folders.len() + 4 }
+pub fn height(s: State) -> u64 { 2 + 9 + (if s.have.len() > 0 { 1 + s.have.len() } else { 0 }) + s.folders.len() + 4 }

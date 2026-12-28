@@ -136,12 +136,14 @@ by itself once you have.
 
 Claude Code in the Claude app and Codex in the ChatGPT app keep their sessions where the programs do. So
 conversations you have there are in ferry's lists like any other, and `ferry claude --app` or `ferry codex --app`
-opens the conversation in the app. In the list of agents, `a` does the same. To have that every time, change
-"Claude Code opens in" or "Codex opens in" in `ferry settings`; `--terminal`, or `t` in the list, is then the way
-back for one time. You still need `claude` and `codex` themselves.
+opens the conversation in the app. In the list of agents, `a` does the same. To have that every time, choose the
+app under "When you run ferry" in `ferry settings`; `--terminal`, or `t` in the list, is then the way back for one
+time. You still need `claude` and `codex` themselves.
 
 If you ask the agent in one app to run `ferry codex` or `ferry claude`, the other app opens.
 
+- The [background](#in-the-background) keeps both in line, the program and the app. A conversation it carries
+  turns up in the Claude app within seconds, and in the ChatGPT app when you switch to it.
 - The ChatGPT app lists only sessions Codex has come across. When ferry writes one and the app is installed, it
   has your `codex` read it once, so it is in the app's list too.
 - The conversation keeps its folder. The ChatGPT app shows it under a project if that is exactly the project's
@@ -171,16 +173,17 @@ The first `ferry on` opens the settings, and `ferry settings` does at any time. 
  ferry settings
 
    Background             ‹ on ›
-     [x] Claude Code      every conversation
-     [x] Codex            every conversation
+     [x] Claude Code      every conversation, CLI and app
+     [x] Codex            every conversation, CLI and app
  ▌   [x] Grok Build       ‹ from the last week ›                  14 to bring
      [ ] Antigravity      only conversations you take there
    Folders                ‹ all ›
    Sessions of scripts    ‹ left out ›
    Open conversations     ‹ left alone ›
-   Claude Code opens in   ‹ the terminal ›
-   Codex opens in         ‹ the ChatGPT app ›
    New versions           ‹ tell me ›
+   When you run ferry
+     Claude Code opens    ‹ where you are ›
+     Codex opens          ‹ always in the ChatGPT app ›
 ```
 
 - An agent that is on gets every new conversation, and earlier ones as far back as you choose. `ferry on grok

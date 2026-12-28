@@ -47,6 +47,16 @@ test "an agent is turned on with its earlier conversations" {
     assert ferry.settings.since(settings(s), .Antigravity) is .None
 }
 
+test "an agent with an app is kept in line in both, and one without says nothing of it" {
+    let s = sample([.Claude, .Codex])
+    assert std.text.contains(screen(mut s), "every conversation, CLI and app")
+    press(mut s, terminal.KEY_DOWN, 2)
+    press(mut s, terminal.KEY_RIGHT, 1)
+    assert std.text.contains(screen(mut s), "from the last week ›  CLI and app")
+    s.have = Vec.new()
+    assert !std.text.contains(screen(mut s), "CLI and app") && !std.text.contains(screen(mut s), "When you run ferry")
+}
+
 test "folders are chosen from those in use, and none chosen means all" {
     let s = sample([.Claude, .Codex])
     press(mut s, terminal.KEY_DOWN, 5)
@@ -62,14 +72,14 @@ test "folders are chosen from those in use, and none chosen means all" {
 test "Enter saves and Escape does not" {
     let s = sample([.Claude, .Codex])
     press(mut s, terminal.KEY_UP, 1)
-    press(mut s, terminal.KEY_RIGHT, 1)
-    assert settings(s).updates == .Install && !settings(s).open
-    press(mut s, terminal.KEY_UP, 1)
-    assert std.text.contains(screen(mut s), "Codex opens in") && std.text.contains(screen(mut s), "the terminal") && !std.text.contains(screen(mut s), "Claude Code opens in")
+    assert std.text.contains(screen(mut s), "When you run ferry") && std.text.contains(screen(mut s), "Codex opens") && std.text.contains(screen(mut s), "where you are") && !std.text.contains(screen(mut s), "Claude Code opens")
     press(mut s, ' ', 1)
     assert settings(s).apps == [ferry.Agent.Codex] && std.text.contains(screen(mut s), "the ChatGPT app")
     press(mut s, ' ', 1)
     assert settings(s).apps.len() == 0
+    press(mut s, terminal.KEY_UP, 1)
+    press(mut s, terminal.KEY_RIGHT, 1)
+    assert settings(s).updates == .Install && !settings(s).open
     press(mut s, terminal.KEY_UP, 1)
     assert std.text.contains(screen(mut s), "left alone")
     press(mut s, ' ', 1)
