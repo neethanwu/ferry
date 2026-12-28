@@ -1,7 +1,7 @@
 namespace ferry.target
 
 fn sample(back: bool) -> State {
-    State { title: "Fix the login bug", choices: [Choice { agent: .Codex, has: has(.Some(ferry.list.Gap { turns: 3, open: false })) }, Choice { agent: .Grok, has: has(.None) }, Choice { agent: .Antigravity, has: has(.Some(ferry.list.Gap { turns: 0, open: false })) }], at: 0, back, done: false }
+    State { title: "Fix the login bug", choices: [Choice { agent: .Codex, has: has(.Some(ferry.list.Gap { turns: 3, open: false })), can: true, app: false }, Choice { agent: .Grok, has: has(.None), can: false, app: false }, Choice { agent: .Antigravity, has: has(.Some(ferry.list.Gap { turns: 0, open: false })), can: false, app: false }], at: 0, back, done: false, other: false }
 }
 
 fn press(mut s: State, code: u32, mods: u8) -> tui.Action { key(mut s, .Key { code, mods, kind: terminal.KEY_PRESS }) }
@@ -19,6 +19,19 @@ test "every agent says what it has of the conversation" {
     assert has(.Some(ferry.list.Gap { turns: 1, open: true })) == "1 turn to add; open there, close it first"
     let t = sample(false)
     assert std.text.contains(screen(mut t), "esc cancel")
+}
+
+test "an agent that has an app can be opened in the other place" {
+    let s = sample(true)
+    assert std.text.contains(screen(mut s), "a in the app")
+    assert press(mut s, 't', 0) is .None
+    assert press(mut s, 'a', 0) is .Quit
+    assert s.done && s.other
+    let t = sample(false)
+    t.choices[0].app = true
+    assert std.text.contains(screen(mut t), "enter open in the app   t in the terminal   esc cancel")
+    press(mut t, terminal.KEY_DOWN, 0)
+    assert !std.text.contains(screen(mut t), "app") && press(mut t, 'a', 0) is .None && !t.done
 }
 
 test "the arrows wrap and Enter takes the agent" {

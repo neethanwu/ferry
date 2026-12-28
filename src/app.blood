@@ -1,0 +1,149 @@
+/// The desktop apps of Claude Code and Codex. They keep their sessions where the programs do, so there is
+/// nothing else to carry, only another way to open a session.
+namespace ferry.app
+
+/// Agents whose app opens the sessions of the program.
+pub fn able() -> Vec<ferry.Agent> { [.Claude, .Codex] }
+
+pub fn title(a: ferry.Agent) -> str { if a is .Codex { "ChatGPT" } else { "Claude" } }
+
+/// Whether the app of agent `a` is on this Mac.
+pub fn there(a: ferry.Agent) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if !able().contains(a) { return false }
+    let names: Vec<str> = if a is .Codex { ["ChatGPT", "Codex"] } else { ["Claude"] }
+    for d in ["${std.sys.Env.var("HOME") ?? ""}/Applications", "/Applications"] {
+        for n in names { if std.sys.Fs.exists("$d/$n.app") catch { _ => false } { return true } }
+    }
+    false
+}
+
+pub fn all() -> Vec<ferry.Agent> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<ferry.Agent> = Vec.new()
+    for a in able() { if there(a) { out.push(a) } }
+    out
+}
+
+/// What opens session `id` in the app of agent `a`.
+pub fn command(a: ferry.Agent, id: str) -> Vec<str> {
+    ["open", if a is .Codex { "codex://threads/$id" } else { "claude://resume?session=$id" }]
+}
+
+/// Whether ferry was started from within one of the apps, by the agent there.
+pub fn inside() -> bool needs { std.sys.Env } {
+    (std.sys.Env.var("CLAUDE_CODE_ENTRYPOINT") ?? "") == "claude-desktop" || std.sys.Env.var_non_empty("CODEX_INTERNAL_ORIGINATOR_OVERRIDE") is .Some(_)
+}
+
+/// What to do about a conversation that is still open in `a`, when its app may be what has it.
+pub fn hint(a: ferry.Agent) -> str {
+    "If the ${title(a)} app has it, quit the app. Or turn on Open conversations in ferry settings, and it can stay open."
+}
+
+/// Requests to Codex, each a method and its parameters: one message a line.
+pub fn asking(requests: Vec<(str, str)>) -> str {
+    let out: str = "{\"id\":0,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"ferry\",\"version\":\"${ferry.VERSION}\"},\"capabilities\":{\"experimentalApi\":true}}}\n{\"method\":\"initialized\"}\n"
+    for i in 0..requests.len() { out.push("{\"id\":${i + 1},\"method\":\"${requests[i].0}\",\"params\":${requests[i].1}}\n") }
+    out
+}
+
+/// Hands $1 to Codex and passes on its $2 answers. Codex stops when its input ends, answered or not, so that is
+/// held open until then. After 15 seconds it is stopped: nothing here may hold the background up.
+const ASK: str = "d=$$(mktemp -d) && mkfifo \"$$d/done\" || exit 1
+cd /
+(sleep 15; kill \"$$(cat \"$$d/pid\")\") >/dev/null 2>&1 &
+late=$$!
+{ printf '%s' \"$$1\"; read -r _ <\"$$d/done\"; } |
+sh -c 'echo $$$$ >\"$$1/pid\"; exec codex app-server' sh \"$$d\" 2>/dev/null |
+{ n=0
+  while [ \"$$n\" -lt \"$$2\" ] && IFS= read -r l; do case $$l in '{\"id\":'*|'{\"error\":'*) n=$$((n+1)); printf '%s\\n' \"$$l\";; esac; done
+  echo >\"$$d/done\"; }
+kill \"$$late\" 2>/dev/null
+rm -rf \"$$d\""
+
+/// What Codex answers, one line each. Nothing depends on it, so trouble with it is not reported.
+fn ask(requests: Vec<(str, str)>) -> str needs { std.sys.Fs, std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", ASK, "sh", asking(requests), "${requests.len() + 1}"]
+    let out = std.sys.Process.run(cmd) catch { _ => return "" }
+    out.stdout.clone()
+}
+
+/// Has Codex read sessions ferry wrote. Its app lists only what Codex itself has come across, and reading a
+/// session is enough for that.
+pub fn show(ids: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if ids.len() == 0 || !there(.Codex) { return }
+    let requests: Vec<(str, str)> = Vec.new()
+    for id in ids { requests.push(("thread/read", "{\"threadId\":${ferry.turn.quoted(id)}}")) }
+    let _ = ask(requests)
+}
+
+@derive(std.Json)
+struct Root { path: str }
+@derive(std.Json)
+struct Project { roots: Vec<Root> }
+@derive(std.Json)
+struct Projects {
+    data: Vec<Project>
+    nextCursor: Option<str>
+}
+@derive(std.Json)
+struct Answer { result: Projects }
+
+fn projects() -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Process } { roots(ask([("project/list", "{\"limit\":1000}")])) }
+
+/// The folders of all projects, going by what Codex answered; `.None` when that does not tell.
+pub fn roots(answers: str) -> Option<Vec<str>> {
+    for l in std.text.lines(answers) {
+        if !l.starts_with("{\"id\":1,") { continue }
+        let known = std.json.decode<Answer>(l) catch { _ => return .None }
+        if known.result.nextCursor is .Some(_) { return .None }
+        let out: Vec<str> = Vec.new()
+        for p in known.result.data { for r in p.roots { out.push(r.path.clone()) } }
+        return .Some(out)
+    }
+    .None
+}
+
+/// Whether folder `cwd` is in none of the projects at `roots`.
+pub fn outside(roots: Vec<str>, cwd: str) -> bool {
+    for r in roots { if cwd == r || cwd.starts_with("$r/") { return false } }
+    true
+}
+
+/// Folders ferry has added as projects. Each is added once, so that one the user removes stays away.
+fn book() -> str needs { std.sys.Env } { "${ferry.link.dir()}/projects.json" }
+
+fn added() -> Vec<str> needs { std.sys.Fs, std.sys.Env } { try { std.json.decode<Vec<str>>(std.sys.Fs.read_text(book())?)? } catch { _ => Vec.new() } }
+
+/// Makes folder `cwd` a project of the ChatGPT app, which shows a session under a project only if there is
+/// one for its folder. True if it was added. The app has to do it: it does not notice what others add until
+/// it is started again. It may have to start first, so this waits a while for it.
+pub fn project(cwd: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    if !there(.Codex) || cwd == "/" || cwd == (std.sys.Env.var("HOME") ?? "") { return false }
+    let known = added()
+    if known.contains(cwd) || !outside(projects() ?? return false, cwd) { return false }
+    let cmd = std.sys.command("open")
+    cmd.args = ["codex://threads/new?path=${ferry.percent(cwd, "-_.~/")}"]
+    let _ = std.sys.Process.run_status(cmd) catch { _ => return false }
+    for _ in 0..30 {
+        std.time.sleep(std.time.millis(250))
+        if outside(projects() ?? continue, cwd) { continue }
+        known.push(cwd.clone())
+        std.sys.Fs.make_dir_all(ferry.link.dir())?
+        std.sys.Fs.write_atomic(book(), std.bytes.of_str(std.json.encode(known)))?
+        return true
+    }
+    false
+}
+
+/// Sessions of Codex that ferry made, the newest first.
+pub fn made(l: ferry.link.Ledger, most: u64) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    let i = l.links.len()
+    while i > 0 && out.len() < most {
+        i -= 1
+        for s in [l.links[i].a.clone(), l.links[i].b.clone()] {
+            if s.agent is .Codex && s.ours && !ferry.carry.has(out, s.id) && (std.sys.Fs.exists(s.path) catch { _ => false }) { out.push(s.id.clone()) }
+        }
+    }
+    out
+}

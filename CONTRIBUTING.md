@@ -64,7 +64,7 @@ Changes need to keep these true:
 - ferry adds only to sessions it created, only at the end, and never to one that is open.
 - If both sides moved on, nothing is merged and nothing is lost.
 - It can be killed at any moment, and the next run finishes the job.
-- An agent's own index is never written. Its settings are only while the user has open conversations turned on:
+- An agent's own index is never written. Codex is only asked to read what ferry wrote, and then lists it and names its projects. The ChatGPT app adds one when ferry opens a conversation there. Its settings are only while the user has open conversations turned on:
   one hook, put in and taken out by `src/hooks.blood`, with every other byte of the file left as it was.
 - The hook only reads, never fails and never prints an error: it runs in front of the user's message.
 - ferry keeps no conversation text of its own and sends nothing about the user anywhere. Its only request asks

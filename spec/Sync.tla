@@ -10,6 +10,10 @@
 (* it loads a session and does not look at the file again until the next   *)
 (* time it is opened.                                                      *)
 (*                                                                         *)
+(* The desktop apps are agents like the programs: they load a session when *)
+(* it is looked at and keep it open for hours. Codex's app lists only the  *)
+(* sessions Codex has read, so Ferry has it read those it made.            *)
+(*                                                                         *)
 (* Left out: the size limits, compaction, what a turn is made of, and the  *)
 (* moment between Grok reading a session and listing it as open. Nothing   *)
 (* Ferry can hold closes that one; it lasts well under half a second.      *)
@@ -27,6 +31,7 @@ CONSTANTS
     KeepLinks,      \* keep a session's old link when the conversation moves to a new pair
     SearchAll,      \* look for the conversation in sessions linked through a third agent
     HookLocks,      \* the hook looks only while Ferry is not at work, so the ledger is up to date
+    ShowAgain,      \* a new run has Codex read what Ferry made earlier, in case it was killed before that
     Hooks,          \* an open session may be given turns along with the user's next message
     Agents          \* the agents in use, out of "claude", "codex" and "grok"
 
@@ -47,12 +52,13 @@ VARIABLES
     links,      \* the ledger, oldest first
     dirty,      \* <<session, agent>> pairs Ferry has yet to look at: the session changed
     pc, job,    \* Ferry's own progress, lost when it is killed
+    shown,      \* sessions Ferry made that Codex has read, so that its app lists them
     crashes,
     needless    \* a new session was made although the old one could have been continued
 
 files == <<count, agent, ours, exists, log, live>>
 user  == <<state, mem, said, home, ctx, with>>
-vars  == <<files, user, links, dirty, pc, job, crashes, needless>>
+vars  == <<files, user, links, dirty, pc, job, shown, crashes, needless>>
 
 Range(q) == {q[i] : i \in 1..Len(q)}
 IsPrefix(p, q) == Len(p) <= Len(q) /\ SubSeq(q, 1, Len(p)) = p
@@ -109,6 +115,7 @@ Init ==
     /\ dirty = {}
     /\ pc = "idle"
     /\ job = NoJob
+    /\ shown = {}
     /\ crashes = 0
     /\ needless = FALSE
 
@@ -299,7 +306,9 @@ Store ==
     /\ exists' = [exists EXCEPT ![job.dst] = TRUE]
     /\ log' = [log EXCEPT ![job.dst] = job.text]
     /\ live' = [live EXCEPT ![job.dst] = job.text]
-    /\ IF LedgerFirst THEN Rest ELSE pc' = "save" /\ UNCHANGED job
+    /\ IF ~LedgerFirst THEN pc' = "save" /\ UNCHANGED job
+       ELSE IF agent[job.dst] = "codex" THEN pc' = "show" /\ UNCHANGED job
+       ELSE Rest
     /\ UNCHANGED <<count, agent, ours, user, links, dirty, needless>>
 
 Save ==
@@ -313,17 +322,29 @@ Save ==
           /\ IF new /\ LedgerFirst THEN pc' = "store" /\ UNCHANGED job ELSE Rest
     /\ UNCHANGED <<files, user, dirty, needless>>
 
+\* Reading changes nothing in the session. The user can have opened it before.
+Show ==
+    /\ pc = "show"
+    /\ shown' = shown \cup {job.dst}
+    /\ Rest
+    /\ UNCHANGED <<files, user, links, dirty, needless>>
+
+Made == {s \in Sids : ours[s] /\ exists[s] /\ agent[s] = "codex" /\ Naming(s) # {}}
+
 \* A new run looks at every recent session.
 Crash ==
     /\ pc # "idle" /\ crashes < MaxCrashes
     /\ crashes' = crashes + 1
     /\ Rest
     /\ dirty' = UNION {Changed(s) : s \in {r \in Sids : exists[r]}}
+    /\ shown' = IF ShowAgain THEN shown \cup Made ELSE shown
     /\ UNCHANGED <<files, user, links, needless>>
 
-Step == (\E s \in Sids, x \in Agents : Look(s, x)) \/ Decide \/ GiveUp \/ Check \/ Write \/ Store \/ Save
+Step == \/ Show
+        \/ /\ (\E s \in Sids, x \in Agents : Look(s, x)) \/ Decide \/ GiveUp \/ Check \/ Write \/ Store \/ Save
+           /\ UNCHANGED shown
 Ferry == Step /\ UNCHANGED crashes
-User == UNCHANGED crashes /\ \E s \in Sids : Load(s) \/ Announce(s) \/ Say(s) \/ Rewind(s) \/ Close(s)
+User == UNCHANGED <<shown, crashes>> /\ \E s \in Sids : Load(s) \/ Announce(s) \/ Say(s) \/ Rewind(s) \/ Close(s)
 Next == User \/ Ferry \/ Crash
 
 -----------------------------------------------------------------------------
@@ -352,8 +373,11 @@ CaughtUp == Quiet =>
     \A t \in 1..said : t \in Range(live[home[t]]) => \A x \in Others(agent[home[t]]) :
         \E r \in Sids : exists[r] /\ agent[r] = x /\ t \in Range(log[r])
 
+\* Once Ferry has caught up, Codex's app lists every session Ferry made there.
+Listed == Quiet => Made \subseteq shown
+
 Spec == Init /\ [][Next]_vars
-Settle(s) == (Announce(s) \/ Close(s)) /\ UNCHANGED crashes
+Settle(s) == (Announce(s) \/ Close(s)) /\ UNCHANGED <<shown, crashes>>
 FairSpec == Init /\ [][User \/ Ferry]_vars /\ WF_vars(Ferry)
             /\ \A s \in Sids : WF_vars(Settle(s))
 

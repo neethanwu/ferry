@@ -438,8 +438,9 @@ fn agent(uuid: str, block: str, stop: str) -> str {
     "\"type\":\"assistant\",\"message\":{\"id\":\"msg_ferry_${std.text.replace(uuid, "-", "")}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"$MODEL\",\"content\":[$block],\"stop_reason\":\"$stop\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}"
 }
 
-/// The model name written on carried messages.
-const MODEL: str = "ferry"
+/// The model named on carried messages: none. The Claude app goes on with the model it finds on the last one,
+/// and takes its own default when that is empty.
+const MODEL: str = ""
 
 pub fn is_object(args: str) -> bool {
     try {

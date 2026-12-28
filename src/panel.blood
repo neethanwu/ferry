@@ -16,6 +16,9 @@ pub struct State {
     scripts: bool
     open: bool
     updates: ferry.settings.Updates
+    /// Agents opened in their app, and those that have one on this Mac.
+    apps: Vec<ferry.Agent>
+    have: Vec<ferry.Agent>
     talks: Vec<ferry.settings.Talk>
     home: str
     now: i64
@@ -23,9 +26,9 @@ pub struct State {
     saved: bool
 }
 
-enum Row { Power, Agent { i: u64 }, Folders, Folder { i: u64 }, Scripts, Open, Updates }
+enum Row { Power, Agent { i: u64 }, Folders, Folder { i: u64 }, Scripts, Open, App { agent: ferry.Agent }, Updates }
 
-pub fn state(s: ferry.settings.Settings, on: bool, installed: Vec<ferry.Agent>, talks: Vec<ferry.settings.Talk>, here: str, home: str, now: i64) -> State {
+pub fn state(s: ferry.settings.Settings, on: bool, installed: Vec<ferry.Agent>, have: Vec<ferry.Agent>, talks: Vec<ferry.settings.Talk>, here: str, home: str, now: i64) -> State {
     let lines: Vec<Line> = Vec.new()
     for a in ferry.agents() {
         let was = ferry.settings.since(s, a)
@@ -40,7 +43,7 @@ pub fn state(s: ferry.settings.Settings, on: bool, installed: Vec<ferry.Agent>, 
         if folders.len() >= FOLDERS { break }
         if !t.scripted && !ferry.carry.has(folders, t.cwd) { folders.push(t.cwd.clone()); picked.push(false) }
     }
-    State { on, lines: move lines, chosen: s.folders.len() > 0, folders: move folders, picked: move picked, scripts: s.scripts, open: s.open, updates: s.updates, talks: talks.clone(), home: home.clone(), now, at: 0, saved: false }
+    State { on, lines: move lines, chosen: s.folders.len() > 0, folders: move folders, picked: move picked, scripts: s.scripts, open: s.open, updates: s.updates, apps: s.apps.clone(), have: have.clone(), talks: talks.clone(), home: home.clone(), now, at: 0, saved: false }
 }
 
 /// Before the user has chosen anything: agents they used in the last month are on. Copies in one they
@@ -53,7 +56,7 @@ pub fn suggest(mut s: State) {
 
 /// The settings as they stand on the screen.
 pub fn settings(s: State) -> ferry.settings.Settings {
-    let out = ferry.settings.Settings { agents: Vec.new(), folders: Vec.new(), scripts: s.scripts, updates: s.updates, open: s.open }
+    let out = ferry.settings.Settings { agents: Vec.new(), folders: Vec.new(), scripts: s.scripts, updates: s.updates, open: s.open, apps: s.apps.clone() }
     for l in s.lines {
         if !l.on { continue }
         let from = ferry.settings.back(l.back, s.now)
@@ -71,6 +74,7 @@ fn rows(s: State) -> Vec<Row> {
     if s.chosen { for i in 0..s.folders.len() { out.push(.Folder { i }) } }
     out.push(.Scripts)
     out.push(.Open)
+    for a in s.have { out.push(.App { agent: a }) }
     out.push(.Updates)
     out
 }
@@ -101,6 +105,12 @@ fn change(mut s: State, right: bool, space: bool) {
         }
         .Scripts => { s.scripts = !s.scripts }
         .Open => { s.open = !s.open }
+        .App { agent } => {
+            let left: Vec<ferry.Agent> = Vec.new()
+            for a in s.apps { if a != agent { left.push(a) } }
+            if left.len() == s.apps.len() { left.push(agent) }
+            s.apps = move left
+        }
         .Updates => {
             let all: Vec<ferry.settings.Updates> = [.Tell, .Install, .Never]
             for k in 0..3 { if all[k] == s.updates { s.updates = all[turn(k, 3, right)]; return } }
@@ -164,6 +174,7 @@ pub fn draw(mut s: State, mut v: tui.View<ferry.pick.Msg>) {
                 .Folder { i } => { left = "  ${if s.picked[i] { "[x]" } else { "[ ]" }} ${ferry.tilde(s.folders[i], s.home)}" }
                 .Scripts => { left = "Sessions of scripts"; value = if s.scripts { "‹ included ›" } else { "‹ left out ›" } }
                 .Open => { left = "Open conversations"; value = if s.open { "‹ get new turns too ›" } else { "‹ left alone ›" } }
+                .App { agent } => { left = "${ferry.title(agent)} opens in"; value = if s.apps.contains(agent) { "‹ the ${ferry.app.title(agent)} app ›" } else { "‹ the terminal ›" } }
                 .Updates => { left = "New versions"; value = match s.updates { .Tell => "‹ tell me ›", .Install => "‹ install ›", .Never => "‹ do not look ›" } }
             }
             let here = k == s.at
@@ -197,9 +208,10 @@ fn help(s: State) -> str {
         .Folder { .. } => "With everything below it.",
         .Scripts => "Sessions started by claude -p, codex exec, grok -p and agy -p.",
         .Open => if s.open { "The model gets them with your next message there. Adds a hook to the agents' settings." } else { "They get new turns once they are closed and opened again." }
+        .App { agent } => "Where ferry ${ferry.verb(agent)} takes you. For one time: --app or --terminal.",
         .Updates => "Asks GitHub once a day. Nothing about you or your conversations is sent.",
     }
 }
 
 /// Lines the screen needs at most.
-pub fn height(s: State) -> u64 { 2 + 9 + s.folders.len() + 4 }
+pub fn height(s: State) -> u64 { 2 + 9 + s.have.len() + s.folders.len() + 4 }

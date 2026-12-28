@@ -95,8 +95,8 @@ In the folder you are working in, run `ferry`. Choose the conversation, then the
 Or name the agent, and ferry takes you there directly:
 
 ```
-ferry claude [--session ID] [--no-open] [-- ARGS]
-ferry codex  [--session ID] [--no-open] [-- ARGS]
+ferry claude [--session ID] [--app] [--no-open] [-- ARGS]
+ferry codex  [--session ID] [--app] [--no-open] [-- ARGS]
 ferry grok   [--session ID] [--no-open] [-- ARGS]
 ferry agy    [--session ID] [--no-open] [-- ARGS]
 ```
@@ -132,6 +132,26 @@ status` shows the IDs.
 If you carry a conversation to an agent where it is still open, ferry asks you to close it there and goes on
 by itself once you have.
 
+### In the desktop apps
+
+Claude Code in the Claude app and Codex in the ChatGPT app keep their sessions where the programs do. So
+conversations you have there are in ferry's lists like any other, and `ferry claude --app` or `ferry codex --app`
+opens the conversation in the app. In the list of agents, `a` does the same. To have that every time, change
+"Claude Code opens in" or "Codex opens in" in `ferry settings`; `--terminal`, or `t` in the list, is then the way
+back for one time. You still need `claude` and `codex` themselves.
+
+If you ask the agent in one app to run `ferry codex` or `ferry claude`, the other app opens.
+
+- The ChatGPT app lists only sessions Codex has come across. When ferry writes one and the app is installed, it
+  has your `codex` read it once, so it is in the app's list too.
+- The conversation keeps its folder. The ChatGPT app shows it under a project if that is exactly the project's
+  folder, and only under Recents otherwise. When ferry opens a conversation there and its folder is in no project yet,
+  it adds one, once: a project you remove stays away.
+- An app holds on to a conversation after you leave it. If ferry says it is still open there, quit the app, or
+  turn on [open conversations](#open-conversations).
+- Grok Build and Antigravity open in the terminal. The Antigravity app keeps its conversations apart from the
+  CLI's, and ferry does not see those.
+
 ### In the background
 
 ```
@@ -158,6 +178,8 @@ The first `ferry on` opens the settings, and `ferry settings` does at any time. 
    Folders                ‹ all ›
    Sessions of scripts    ‹ left out ›
    Open conversations     ‹ left alone ›
+   Claude Code opens in   ‹ the terminal ›
+   Codex opens in         ‹ the ChatGPT app ›
    New versions           ‹ tell me ›
 ```
 

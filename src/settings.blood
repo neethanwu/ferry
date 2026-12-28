@@ -31,6 +31,9 @@ pub struct Settings {
     /// Conversations that are open take in what was said in another agent, through a hook.
     @std.Json(default: true)
     open: bool
+    /// Agents whose sessions ferry opens in the desktop app instead of the terminal.
+    @std.Json(default: true)
+    apps: Vec<ferry.Agent>
 }
 
 pub const DAY_NS: i64 = 86_400_000_000_000
@@ -57,7 +60,7 @@ pub fn save(s: Settings) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoErr
 pub fn plain(agents: Vec<ferry.Agent>, now: i64) -> Settings {
     let list: Vec<Kept> = Vec.new()
     for a in agents { list.push(Kept { agent: a, since: now - DAY_NS }) }
-    Settings { agents: move list, folders: Vec.new(), scripts: false, updates: .Tell, open: false }
+    Settings { agents: move list, folders: Vec.new(), scripts: false, updates: .Tell, open: false, apps: Vec.new() }
 }
 
 pub fn since(s: Settings, a: ferry.Agent) -> Option<i64> {

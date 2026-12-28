@@ -8,6 +8,9 @@ pub struct Choice {
     agent: ferry.Agent
     /// What it has of the conversation.
     has: str
+    /// Its app is on this Mac, and is where it opens unless the user says otherwise.
+    can: bool
+    app: bool
 }
 
 pub struct State {
@@ -17,6 +20,8 @@ pub struct State {
     /// There is a list to go back to.
     back: bool
     done: bool
+    /// Open it in the other place than usual.
+    other: bool
 }
 
 /// What an agent has of a conversation; `.None` when it never saw it.
@@ -38,6 +43,8 @@ pub fn key(mut s: State, ev: terminal.Event) -> tui.Action {
             if code == terminal.KEY_UP || (ctrl && (code == 'p' || code == 'k')) { s.at = (s.at + n - 1) % n; return .Redraw }
             if code == terminal.KEY_DOWN || (ctrl && (code == 'n' || code == 'j')) { s.at = (s.at + 1) % n; return .Redraw }
             if code == terminal.KEY_ENTER { s.done = true; return .Quit }
+            let c = s.choices[s.at]
+            if !ctrl && c.can && code == (if c.app { 't' } else { 'a' }) { s.done = true; s.other = true; return .Quit }
             if ctrl && code == 'c' { s.back = false; return .Quit }
             if code == terminal.KEY_ESCAPE { return .Quit }
             .None
@@ -63,15 +70,17 @@ pub fn draw(mut s: State, mut v: tui.View<ferry.pick.Msg>) {
             }
         }
         v.text("")
-        v.text(if s.back { "  ↑↓ choose   enter open   esc back" } else { "  ↑↓ choose   enter open   esc cancel" }, .{ foreground: t.faint.foreground })
+        let c = s.choices[s.at]
+        let open = if !c.can { "enter open" } else if c.app { "enter open in the app   t in the terminal" } else { "enter open   a in the app" }
+        v.text("  ↑↓ choose   $open   esc ${if s.back { "back" } else { "cancel" }}", .{ foreground: t.faint.foreground })
     }
 }
 
-pub enum Answer { Go { to: ferry.Agent }, Back, Cancel }
+pub enum Answer { Go { to: ferry.Agent, app: bool }, Back, Cancel }
 
 pub fn run(title: str, choices: Vec<Choice>, at: u64, back: bool) -> Answer
     needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } fails { std.sys.IoError } {
-    let s = State { title: title.clone(), choices: choices.clone(), at, back, done: false }
+    let s = State { title: title.clone(), choices: choices.clone(), at, back, done: false, other: false }
     ferry.pick.show((AROUND + choices.len()).to_u16(), mut s, { mut s, mut v => draw(mut s, mut v) }, { mut s, ev, _rx => key(mut s, ev) })?
-    if s.done { .Go { to: s.choices[s.at].agent } } else if s.back { .Back } else { .Cancel }
+    if s.done { .Go { to: s.choices[s.at].agent, app: s.choices[s.at].app != s.other } } else if s.back { .Back } else { .Cancel }
 }

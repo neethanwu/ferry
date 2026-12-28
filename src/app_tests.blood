@@ -1,0 +1,33 @@
+namespace ferry.app
+
+test "an app is found in either folder, and only for agents that have one" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        assert all().len() == 0
+        std.sys.Fs.make_dir_all("/Applications/ChatGPT.app")?
+        assert all() == [ferry.Agent.Codex] && !there(.Grok)
+        std.sys.Fs.make_dir_all("/Applications/Claude.app")?
+        assert all() == able()
+    }
+}
+
+test "sessions are opened by the links the apps answer to" {
+    assert command(.Codex, "x") == ["open", "codex://threads/x"]
+    assert command(.Claude, "x") == ["open", "claude://resume?session=x"]
+}
+
+test "Codex is asked for every session" {
+    let lines = std.text.split(std.text.trim(asking([("thread/read", "{}"), ("thread/read", "{\"threadId\":\"b\"}")])), "\n")
+    assert lines.len() == 4
+    assert lines[3] == "{\"id\":2,\"method\":\"thread/read\",\"params\":{\"threadId\":\"b\"}}"
+}
+
+test "a folder is in a project or outside all of them" {
+    let some = "{\"id\":0,\"result\":{}}\n{\"id\":1,\"result\":{\"data\":[{\"id\":\"x\",\"name\":\"a\",\"roots\":[{\"path\":\"/w/a\"}],\"metadata\":{},\"recencyAt\":null}],\"nextCursor\":null}}\n"
+    let known = roots(some) ?? Vec.new()
+    assert known == ["/w/a"]
+    assert !outside(known, "/w/a") && !outside(known, "/w/a/sub")
+    assert outside(known, "/w/ab") && outside(known, "/w")
+    // Not told, or not all of it.
+    assert roots("") is .None && roots("{\"id\":0,\"result\":{}}\n{\"error\":{\"code\":-32600},\"id\":1}\n") is .None
+    assert roots(std.text.replace(some, "\"nextCursor\":null", "\"nextCursor\":\"more\"")) is .None
+}

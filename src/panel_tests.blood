@@ -7,7 +7,7 @@ fn talk(a: ferry.Agent, cwd: str, days: i64) -> ferry.settings.Talk {
 }
 
 fn sample(on: Vec<ferry.Agent>) -> State {
-    state(ferry.settings.plain(on, NOW), true, [.Claude, .Codex, .Grok], [talk(.Claude, "/me/app", 0), talk(.Claude, "/me/site", 5), talk(.Codex, "/me/app", 90)], "/me/app", "/me", NOW)
+    state(ferry.settings.plain(on, NOW), true, [.Claude, .Codex, .Grok], [.Codex], [talk(.Claude, "/me/app", 0), talk(.Claude, "/me/site", 5), talk(.Codex, "/me/app", 90)], "/me/app", "/me", NOW)
 }
 
 fn press(mut s: State, code: u32, times: u64) { for _ in 0..times { key(mut s, .Key { code, mods: 0, kind: terminal.KEY_PRESS }) } }
@@ -64,6 +64,12 @@ test "Enter saves and Escape does not" {
     press(mut s, terminal.KEY_UP, 1)
     press(mut s, terminal.KEY_RIGHT, 1)
     assert settings(s).updates == .Install && !settings(s).open
+    press(mut s, terminal.KEY_UP, 1)
+    assert std.text.contains(screen(mut s), "Codex opens in") && std.text.contains(screen(mut s), "the terminal") && !std.text.contains(screen(mut s), "Claude Code opens in")
+    press(mut s, ' ', 1)
+    assert settings(s).apps == [ferry.Agent.Codex] && std.text.contains(screen(mut s), "the ChatGPT app")
+    press(mut s, ' ', 1)
+    assert settings(s).apps.len() == 0
     press(mut s, terminal.KEY_UP, 1)
     assert std.text.contains(screen(mut s), "left alone")
     press(mut s, ' ', 1)

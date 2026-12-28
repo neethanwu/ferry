@@ -93,6 +93,6 @@ pub fn remove(p: Plan) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys
 /// Empties ferry's folder. One the user chose with FERRY_HOME can hold things that are not ferry's.
 fn clear(dir: str) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     if std.sys.Env.var_non_empty("FERRY_HOME") is .None { std.sys.Fs.remove_tree(dir)?; return }
-    for f in ["links.json", "settings.json", "latest.json", "serve.log", "serve.lock", "lock", "hooks.json", "hooks.lock"] { std.sys.Fs.remove_tree("$dir/$f")? }
+    for f in ["links.json", "settings.json", "latest.json", "serve.log", "serve.lock", "lock", "hooks.json", "hooks.lock", "projects.json"] { std.sys.Fs.remove_tree("$dir/$f")? }
     if std.sys.Fs.list(dir)?.len() == 0 { std.sys.Fs.remove_tree(dir)? }
 }

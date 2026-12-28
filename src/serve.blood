@@ -36,6 +36,8 @@ pub fn serve(agents: Vec<ferry.Agent>, set: ferry.settings.Settings, live: bool)
     let done: std.Map<str, i64> = std.Map.new()
     let waiting: std.Map<str, str> = std.Map.new()
     let round: u64 = 0
+    // Those an earlier run was stopped before showing, or made before ferry did.
+    try { ferry.app.show(ferry.app.made(ferry.link.load()?, 200)) } catch { _ => {} }
     while true {
         if live {
             // Settings that cannot be read leave the last ones in force.
@@ -95,7 +97,10 @@ fn step(a: ferry.Agent, to: ferry.Agent, s: ferry.Session, set: ferry.settings.S
         // Without its folder a session cannot be opened anywhere.
         if !std.sys.Fs.exists(cwd)? { return .Done }
         let out = std.sys.Fs.with_lock("${ferry.link.dir()}/lock", .Exclusive, || ferry.carry.carry(a, to, cwd, s, false, ferry.hooks.takes(set, a, to, cwd))?)?
-        if out.moved { std.sys.Stdio.write_out("${clock()}  $cwd: ${out.said}\n")? }
+        if out.moved {
+            if to is .Codex { ferry.app.show([out.id.clone()]) }
+            std.sys.Stdio.write_out("${clock()}  $cwd: ${out.said}\n")?
+        }
         return .Done
     } catch {
         ferry.Stop { on, .. } => return if on.len > 0 { .Waiting { on } } else { .Done },

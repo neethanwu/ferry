@@ -21,6 +21,8 @@ usage:
 
 options:
   --session ID   carry this session instead of choosing from a list
+  --app          open it in the desktop app, for Claude Code and Codex; --terminal does the opposite.
+                 ferry settings has what applies without either
   --no-open      prepare the session and print the command to open it
   --scripts      also carry sessions started by claude -p, codex exec, grok -p and agy -p
   --help, --version
@@ -62,11 +64,13 @@ pub struct Stop {
 struct Options {
     session: str
     open: bool
+    /// In the app or in the terminal; `.None` leaves it to the settings.
+    app: Option<bool>
     rest: Vec<str>
 }
 
 fn options(a: Vec<str>) -> Options fails { Stop } {
-    let o = Options { session: "", open: true, rest: Vec.new() }
+    let o = Options { session: "", open: true, app: .None, rest: Vec.new() }
     let i: u64 = 1
     while i < a.len() {
         if a[i] == "--" {
@@ -74,6 +78,8 @@ fn options(a: Vec<str>) -> Options fails { Stop } {
             break
         }
         if a[i] == "--no-open" { o.open = false }
+        else if a[i] == "--app" { o.app = .Some(true) }
+        else if a[i] == "--terminal" { o.app = .Some(false) }
         else if a[i] == "--session" && i + 1 < a.len() {
             i += 1
             o.session = a[i].clone()
@@ -309,7 +315,7 @@ fn screen(turn_on: bool)
     if !asks() { std.sys.Stdio.write_out("The background is ${if state is .On { "on" } else { "off" }}: ${ferry.settings.say(set)}.\n${ferry.settings.path()}\n")?; return }
     let cwd = std.sys.Fs.resolve(".")?
     let project = ferry.list.folder(cwd)? ?? cwd
-    let s = ferry.panel.state(if had is .Some(_) { set } else { ferry.settings.plain(Vec.new(), 0) }, turn_on || state is .On || state is .Terminal, here, ferry.settings.talks(here)?, project, std.sys.Env.var("HOME") ?? "", std.time.wall_ns())
+    let s = ferry.panel.state(if had is .Some(_) { set } else { ferry.settings.plain(Vec.new(), 0) }, turn_on || state is .On || state is .Terminal, here, ferry.app.all(), ferry.settings.talks(here)?, project, std.sys.Env.var("HOME") ?? "", std.time.wall_ns())
     if had is .None { ferry.panel.suggest(mut s) }
     ferry.pick.show(ferry.panel.height(s).to_u16(), mut s, { mut s, mut v => ferry.panel.draw(mut s, mut v) }, { mut s, ev, _rx => ferry.panel.key(mut s, ev) })?
     if !s.saved { std.sys.Stdio.write_out("Nothing changed.\n")?; return }
@@ -413,13 +419,28 @@ fn run(a: Vec<str>) -> u8
     let to = named(verb) ?? fail Stop { why: "unknown command $verb; see ferry --help", on: "" }
     let o = options(a)?
     news()?
-    // Inside another agent, or in a script, there is no terminal to open the next one in.
-    let away = o.open && o.rest.len() == 0 && !asks()
+    let app = in_app(to, o.app, o.rest)?
+    // Inside another agent, or in a script, there is no terminal to open the next one in. An app needs none.
+    let away = o.open && o.rest.len() == 0 && !asks() && !app
     if away { o.open = false }
     if o.open { find_program(verb)? }
     std.sys.Fs.make_dir_all(ferry.link.dir())?
     let source = choose(to, cwd, o.session)? ?? return 130
-    go(source, to, cwd, o, away)?
+    go(source, to, cwd, o, app, away)?
+}
+
+/// Whether agent `a` is to be opened in its app: as asked for, else as the settings say. Arguments for the
+/// program only make sense in the terminal. From within an app there is no terminal to go to.
+fn in_app(a: Agent, asked: Option<bool>, rest: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, Stop } {
+    let app = asked ?? {
+        let set = match ferry.settings.load()? { .Some(s) => s.apps.contains(a), .None => false }
+        return rest.len() == 0 && ferry.app.there(a) && (set || (!asks() && ferry.app.inside()))
+    }
+    if !app { return false }
+    if !ferry.app.able().contains(a) { fail Stop { why: "ferry can open ${joined(ferry.app.able(), "and")} in their apps, not ${title(a)}", on: "" } }
+    if rest.len() > 0 { fail Stop { why: "arguments after -- are for the terminal; leave out --app or them", on: "" } }
+    if !ferry.app.there(a) { fail Stop { why: "the ${ferry.app.title(a)} app is not installed; without --app the conversation opens in the terminal", on: "" } }
+    true
 }
 
 /// Plain `ferry`: asks for the conversation, then for the agent.
@@ -446,14 +467,18 @@ fn start(cwd: str) -> u8
         for b in here {
             if b == r.from { continue }
             if last == .Some(b) { at = choices.len() }
-            choices.push(ferry.target.Choice { agent: b, has: ferry.target.has(ferry.list.missing(r.from, b, r.session, items, ledger)?) })
+            choices.push(ferry.target.Choice { agent: b, has: ferry.target.has(ferry.list.missing(r.from, b, r.session, items, ledger)?), can: ferry.app.there(b), app: in_app(b, .None, Vec.new())? })
         }
-        if here.contains(r.from) { choices.push(ferry.target.Choice { agent: r.from, has: "where it is now" }) }
+        if here.contains(r.from) { choices.push(ferry.target.Choice { agent: r.from, has: "where it is now", can: ferry.app.there(r.from), app: in_app(r.from, .None, Vec.new())? }) }
         match ferry.target.run(r.title, choices, at, rows.len() > 1)? {
-            .Go { to } => {
-                if to == r.from { open(to, r.session.id, Vec.new(), dir)?; return 0 }
+            .Go { to, app } => {
+                if to == r.from {
+                    if app { file(to, dir)? }
+                    open(to, r.session.id, Vec.new(), dir, app)?
+                    return 0
+                }
                 std.sys.Fs.make_dir_all(ferry.link.dir())?
-                return go(source(r, dir), to, cwd, Options { session: "", open: true, rest: Vec.new() }, false)?
+                return go(source(r, dir), to, cwd, Options { session: "", open: true, app: .Some(app), rest: Vec.new() }, app, false)?
             }
             .Back => {}
             .Cancel => return 130,
@@ -463,24 +488,28 @@ fn start(cwd: str) -> u8
 
 /// Carries `source` to `to` and opens it there, or says how to. `away` when the user has to do that in
 /// another terminal than `here`.
-fn go(source: Source, to: Agent, here: str, o: Options, away: bool) -> u8
+fn go(source: Source, to: Agent, here: str, o: Options, app: bool, away: bool) -> u8
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.ProcSys, Folder, std.sys.Random, std.sys.Clock }
     fails { std.sys.IoError, std.os.Errno, std.Malformed, std.json.Bad, Stop } {
     // One switch at a time: two would both read the ledger before either wrote it.
     let known = ferry.carry.asked(ferry.link.load()?, source.session.id, to)
-    let done = carried(source, to, asks())?
+    let done = carried(source, to, asks(), app)?
     std.sys.Stdio.write_out("${done.said}\n")?
     if done.note.len > 0 { std.sys.Stdio.write_out("${done.note}\n")? }
+    // The project comes first: the app does not move a session it has already listed.
+    if o.open && app { file(to, source.cwd)? }
+    if to is .Codex { ferry.app.show([done.id.clone()]) }
     if !known && ferry.background.state()? is .On { follow([source.from, to], source.cwd)? }
-    if o.open { open(to, done.id, o.rest, source.cwd)?; return 0 }
-    let line = std.text.join(command(to, done.id, o.rest), " ")
-    if away || source.cwd != here { line = "cd ${quoted(source.cwd)} && $line" }
+    if o.open { open(to, done.id, o.rest, source.cwd, app)?; return 0 }
+    let line = if app { "open ${quoted(ferry.app.command(to, done.id)[1])}" } else { std.text.join(command(to, done.id, o.rest, app), " ") }
+    if !app && (away || source.cwd != here) { line = "cd ${quoted(source.cwd)} && $line" }
     std.sys.Stdio.write_out(if away { "It is ready. Open it in a new terminal with:\n  $line\n" } else { "Open it with: $line\n" })?
     0
 }
 
-/// Carries, and when the conversation is still open in `to` waits for the user to close it there.
-fn carried(source: Source, to: Agent, wait: bool) -> ferry.carry.Done
+/// Carries, and when the conversation is still open in `to` waits for the user to close it there. In an app
+/// it need not be closed if ferry's hook brings the new turns.
+fn carried(source: Source, to: Agent, wait: bool, app: bool) -> ferry.carry.Done
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random, std.sys.Clock }
     fails { std.sys.IoError, std.os.Errno, std.Malformed, std.json.Bad, Stop } {
     let said = false
@@ -490,10 +519,18 @@ fn carried(source: Source, to: Agent, wait: bool) -> ferry.carry.Done
         let shut = try {
             return std.sys.Fs.with_lock("${ferry.link.dir()}/lock", .Exclusive, || ferry.carry.carry(source.from, to, source.cwd, source.session, true, hooked)?)?
         } catch {
-            Stop { why, on } => if !wait || on.len == 0 { fail Stop { why, on } } else { Stop { why: why.clone(), on: on.clone() } },
+            Stop { why, on } => {
+                if on.len == 0 { fail Stop { why, on } }
+                if app && hooked { return ferry.carry.Done { id: on.clone(), said: "It is open in ${title(to)} already and gets the new turns with your next message there.", note: "", moved: false } }
+                if !wait { fail Stop { why: if ferry.app.there(to) { "$why. ${ferry.app.hint(to)}" } else { why }, on } }
+                Stop { why: why.clone(), on: on.clone() }
+            }
             _ => ?,
         }
-        if !said { std.sys.Stdio.write_out("${shut.why}, and ferry goes on. Ctrl-C to leave it.\n")? }
+        if !said {
+            std.sys.Stdio.write_out("${shut.why}, and ferry goes on. Ctrl-C to leave it.\n")?
+            if ferry.app.there(to) { std.sys.Stdio.write_out("${ferry.app.hint(to)}\n")? }
+        }
         said = true
         while ferry.carry.is_open(to, shut.on)? { std.time.sleep(std.time.millis(300)) }
     }
@@ -516,17 +553,25 @@ extern service Folder {
 }
 
 /// What opens session `id` in agent `a`.
-fn command(a: Agent, id: str, rest: Vec<str>) -> Vec<str> {
+fn command(a: Agent, id: str, rest: Vec<str>, app: bool) -> Vec<str> {
+    if app { return ferry.app.command(a, id) }
     let argv: Vec<str> = match a { .Codex => ["codex", "resume", id.clone()], .Antigravity => ["agy", "--conversation", id.clone()], _ => [verb(a), "--resume", id.clone()] }
     for r in rest { argv.push(r.clone()) }
     argv
 }
 
+/// Gives folder `cwd` a project in the app of agent `a`, if that one needs it to file a session.
+fn file(a: Agent, cwd: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    if a is .Codex && (ferry.app.project(cwd) catch { _ => false }) { std.sys.Stdio.write_out("Added ${std.path.file_name(cwd) ?? cwd} to the projects there.\n")? }
+}
+
 /// Becomes the agent, with session `id` open, in the folder of the conversation: agents look for it there.
-fn open(a: Agent, id: str, rest: Vec<str>, cwd: str) needs { std.sys.Fs, std.sys.Env, std.sys.ProcSys, Folder } fails { std.os.Errno, Stop } {
-    let program = find_program(verb(a))?
+fn open(a: Agent, id: str, rest: Vec<str>, cwd: str, app: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.ProcSys, Folder } fails { std.sys.IoError, std.os.Errno, Stop } {
+    let line = command(a, id, rest, app)
+    let program = find_program(line[0])?
+    if app { std.sys.Stdio.write_out("Opening it in the ${ferry.app.title(a)} app.\n")? }
     provide { std.mem.Arena } { Folder.change(std.ffi.CStr.from_str(cwd) ?? fail std.os.Errno { code: std.os.EINVAL })? }
-    std.sys.exec_replace(program, command(a, id, rest), std.sys.Env.snapshot().set("PWD", cwd) ?? fail std.os.Errno { code: std.os.EINVAL })?
+    std.sys.exec_replace(program, line, std.sys.Env.snapshot().set("PWD", cwd) ?? fail std.os.Errno { code: std.os.EINVAL })?
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.ProcSys, std.sys.Random, std.sys.Clock } {

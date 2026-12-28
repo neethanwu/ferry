@@ -1191,6 +1191,254 @@ def left_open(first, second):
     return w.name
 
 
+class Engine:
+    """Codex's app server, the part of its desktop app that lists and opens sessions."""
+
+    def __init__(self, w):
+        self.p = subprocess.Popen(["codex", "app-server"], cwd=w.work, env=w.env, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.guard = threading.Timer(50, self.p.kill)
+        self.guard.start()
+        self.n = 0
+        self.ask("initialize", clientInfo={"name": "replay", "version": "0"}, capabilities={"experimentalApi": True})
+        self.p.stdin.write('{"method":"initialized"}\n')
+
+    def ask(self, method, **params):
+        self.n += 1
+        self.p.stdin.write(json.dumps({"id": self.n, "method": method, "params": params}) + "\n")
+        self.p.stdin.flush()
+        return next(m["result"] for m in map(json.loads, self.p.stdout) if m.get("id") == self.n)
+
+    def listed(self):
+        """What the app shows: it asks for the sessions Codex knows of, not for those on disk."""
+        return [t["id"] for t in self.ask("thread/list", limit=100, modelProviders=[], sourceKinds=["cli", "vscode", "exec", "appServer"], useStateDbOnly=True)["data"]]
+
+    def say(self, session, text):
+        self.ask("thread/resume", threadId=session)
+        self.ask("turn/start", threadId=session, input=[{"type": "text", "text": text}])
+        next(m for m in map(json.loads, self.p.stdout) if m.get("method") == "turn/completed")
+
+    def close(self):
+        self.p.stdin.close()
+        self.p.wait(10)
+        self.guard.cancel()
+
+
+def with_apps(w):
+    """Puts both apps in the home and a stand-in for `open` on the path; returns what tells the last thing opened."""
+    os.makedirs(f"{w.dir}/bin", exist_ok=True)
+    for app in ("ChatGPT", "Claude"):
+        os.makedirs(f"{w.dir}/Applications/{app}.app")
+    with open(f"{w.dir}/bin/open", "w") as f:
+        # The app makes a project of a folder it is to start a conversation in.
+        f.write(f"""#!{sys.executable}
+import json, subprocess, sys, urllib.parse
+link = urllib.parse.urlparse(sys.argv[1])
+if link.path == "/new":
+    path = urllib.parse.parse_qs(link.query, strict_parsing=True)["path"][0]
+    p = subprocess.Popen(["codex", "app-server"], text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    for m in (dict(id=0, method="initialize", params=dict(clientInfo=dict(name="app", version="0"), capabilities=dict(experimentalApi=True))), dict(method="initialized"),
+              dict(id=1, method="project/create", params=dict(idempotencyKey=path + str(p.pid), name=path.split("/")[-1], roots=[dict(path=path)]))):
+        p.stdin.write(json.dumps(m) + chr(10))
+    p.stdin.flush()
+    assert "result" in next(m for m in map(json.loads, p.stdout) if m.get("id") == 1)
+    p.stdin.close()
+    p.wait()
+with open({w.dir + "/opened"!r}, "a") as f:
+    print(*sys.argv[1:], file=f)
+""")
+    os.chmod(f"{w.dir}/bin/open", 0o755)
+    if not w.env["PATH"].startswith(f"{w.dir}/bin:"):
+        w.env["PATH"] = f"{w.dir}/bin:{w.env['PATH']}"
+    return lambda: open(f"{w.dir}/opened").read().splitlines()[-1]
+
+
+def places():
+    """The app or the terminal: by key, by setting, by option, and from within an app."""
+    w = World("app or terminal")
+    last = with_apps(w)
+    w.claude("SAY-one")
+    code, out = asked(w, [(b"a in the app", b"a")])
+    assert code == 0 and "Opening it in the ChatGPT app" in out, out
+    link = last()
+    assert link == f"codex://threads/{sid(w.logs('codex')[0])}"
+    # The app shows a session under the project of its folder, so there has to be one. Once is enough.
+    folder = os.path.basename(w.work)
+    assert f"Added {folder} to the projects" in out, out
+    engine = Engine(w)
+
+    def projects():
+        return [(p["name"], [r["path"] for r in p["roots"]]) for p in engine.ask("project/list")["data"]]
+
+    assert projects() == [(folder, [w.work])]
+    assert "Added" not in w.ferry("codex", "--app")[1] and len(projects()) == 1
+    # One the user removes is not brought back, and a folder inside a project needs none.
+    engine.ask("project/delete", projectId=engine.ask("project/list")["data"][0]["id"])
+    assert "Added" not in w.ferry("codex", "--app")[1] and projects() == []
+    engine.ask("project/create", idempotencyKey="x", name="above", roots=[{"path": w.dir}])
+    top, w.work = w.work, f"{w.dir}/inner"
+    os.makedirs(w.work)
+    w.claude("SAY-inner")
+    assert "Added" not in w.ferry("codex", "--app")[1] and len(projects()) == 1
+    w.work = top
+    engine.close()
+    # What it is in now can be opened in its app as well.
+    code, out = asked(w, [(b"a in the app", b"\x1b[Aa")])
+    assert code == 0 and "where it is now" in out and "Opening it in the ChatGPT app" in out and last() == link, out
+    # From a folder further down, it is still the session of the project's folder.
+    top, w.work = w.work, f"{w.work}/src"
+    os.makedirs(w.work)
+    _, said = w.ferry("codex", "--app", "--no-open")
+    assert f"Open it with: open '{link}'" in said, said
+    w.work = top
+    with open(w.logs("codex")[0]) as f:
+        assert json.loads(f.readline())["payload"]["cwd"] == top
+    # Without a terminal the user gets a command, unless they are in an app.
+    assert "It is ready. Open it in a new terminal" in w.ferry("codex")[1]
+    w.env["CLAUDE_CODE_ENTRYPOINT"] = "claude-desktop"
+    assert "Opening it in the ChatGPT app" in w.ferry("codex")[1]
+    assert "It is ready. Open it in a new terminal" in w.ferry("codex", "--terminal")[1]
+    assert "It is ready. Open it in a new terminal" in w.ferry("grok")[1]
+    del w.env["CLAUDE_CODE_ENTRYPOINT"]
+    with open(f"{w.dir}/ferry/settings.json", "w") as f:
+        json.dump({"agents": [], "folders": [], "scripts": False, "updates": "Never", "apps": ["Codex"]}, f)
+    os.remove(f"{w.dir}/opened")
+    code, out = asked(w, [(b"t in the terminal", b"\r")])
+    assert code == 0 and last() == link, out
+    # The Claude app would go on with a model named on carried messages.
+    w.codex("SAY-two")
+    w.ferry("claude", "--no-open", "--session", sid(max(w.logs("codex"), key=os.path.getmtime)))
+    with open(max(w.logs("claude"), key=os.path.getmtime)) as f:
+        said = [json.loads(l) for l in f]
+    assert {m["message"]["model"] for m in said if m["type"] == "assistant"} == {""}
+    return w.name
+
+
+class ClaudeApp:
+    """Claude Code the way its desktop app runs it: one process for as long as the session is open."""
+
+    def __init__(self, w, session):
+        self.w = w
+        self.p = subprocess.Popen(["claude", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--resume", session], cwd=w.work,
+                                  env={**w.env, "CLAUDE_CODE_ENTRYPOINT": "claude-desktop"}, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def say(self, text):
+        self.p.stdin.write(json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n")
+        self.p.stdin.flush()
+        next(m for m in map(json.loads, self.p.stdout) if m.get("type") == "result")
+        return self.w.sent("messages")
+
+
+def open_in_apps():
+    """Both apps keep the conversation open, and each is told what was said in the other."""
+    w = World("open in both apps")
+    w.launchd()
+    last = with_apps(w)
+    os.makedirs(f"{w.dir}/ferry")
+    with open(f"{w.dir}/ferry/settings.json", "w") as f:
+        json.dump({"agents": [{"agent": a, "since": 0} for a in ("Claude", "Codex")], "folders": [], "scripts": True, "updates": "Never", "open": True}, f)
+
+    def until(agent, word):
+        end = time.time() + 20
+        while True:
+            found = [p for p in w.logs(agent) if word.encode() in content(p)]
+            if found:
+                return sid(max(found, key=os.path.getmtime))
+            assert time.time() < end, f"{word} did not reach {agent}"
+            time.sleep(0.2)
+
+    engine = claude = None
+    try:
+        w.ferry("on")
+        trust(w)
+        w.claude("SAY-one")
+        b = until("codex", "reply to SAY-one")
+        engine = Engine(w)
+        engine.say(b, "SAY-two")
+        c = until("claude", "reply to SAY-two")
+        claude = ClaudeApp(w, c)
+        once(claude.say("SAY-three"), "SAY-one", "SAY-two", "SAY-three")
+        engine.say(b, "SAY-four")
+        once(w.sent("input"), "SAY-one", "SAY-two", "SAY-three", "SAY-four")
+        once(claude.say("SAY-five"), "SAY-one", "SAY-two", "SAY-three", "SAY-four", "SAY-five")
+        # Going there by hand brings the app to the front; nothing has to be closed.
+        said = w.ferry("codex", "--app", "--session", c)[1]
+        assert "gets the new turns with your next message there" in said and last() == f"codex://threads/{b}", said
+        engine.say(b, "SAY-six")
+        once(w.sent("input"), "SAY-one", "SAY-two", "SAY-three", "SAY-four", "SAY-five", "SAY-six")
+        said = w.ferry("claude", "--app", "--session", b)[1]
+        assert "gets the new turns with your next message there" in said and last() == f"claude://resume?session={c}", said
+        assert len(w.logs("claude")) == 2 and len(w.logs("codex")) == 1, "extra sessions were left behind"
+    finally:
+        for p in (engine, claude):
+            if p:
+                p.p.kill()
+        w.ferry("off")
+    return w.name
+
+
+def apps():
+    """Sessions are opened in the desktop apps, and Codex's lists what ferry brings."""
+    w = World("desktop apps")
+    last = with_apps(w)
+    os.makedirs(f"{w.dir}/broken")
+    with open(f"{w.dir}/broken/codex", "w") as f:
+        f.write("#!/bin/sh\nexit 1\n")
+    os.chmod(f"{w.dir}/broken/codex", 0o755)
+    # Codex looks through the folder once, at its very first start. Later sessions have to be shown to it.
+    w.codex("SAY-before")
+    [native] = w.logs("codex")
+    engine = Engine(w)
+    try:
+        w.claude("SAY-one")
+        a = sid(w.logs("claude")[0])
+        w.ferry("codex", "--app", "--session", a)
+        [b] = [sid(p) for p in w.logs("codex") if p != native]
+        assert last() == f"codex://threads/{b}", last()
+        assert b in engine.listed(), "the app does not list the session"
+        engine.say(b, "SAY-two")
+        once(w.sent("input"), "SAY-one", "SAY-two")
+        # It stays open there after the turn, and is left alone.
+        c, _ = w.ferry("claude", "--no-open", "--session", b)
+        w.claude("SAY-three", c)
+        said = w.ferry("codex", "--no-open", "--session", c, ok=False)[1]
+        assert "close it there first" in said and "quit the app" in said, said
+        engine.close()
+        assert w.ferry("codex", "--no-open", "--session", c)[0] == b
+        engine = Engine(w)
+        engine.say(b, "SAY-four")
+        once(w.sent("input"), "SAY-one", "SAY-two", "SAY-three", "SAY-four")
+        engine.close()
+
+        os.makedirs(f"{w.dir}/ferry", exist_ok=True)
+        with open(f"{w.dir}/ferry/settings.json", "w") as f:
+            json.dump({"agents": [{"agent": x, "since": 0} for x in ("Claude", "Codex")], "folders": [], "scripts": True, "updates": "Never", "apps": ["Claude"]}, f)
+        code, said = asked(w, [], "claude", "--session", b)
+        assert code == 0 and last() == f"claude://resume?session={c}" and "Opening it in the Claude app" in said, said
+        assert f"Open it with: claude --resume {c}" in w.ferry("claude", "--terminal", "--no-open", "--session", b)[1]
+        assert "not Grok Build" in w.ferry("grok", "--app", ok=False)[1]
+        assert "leave out --app" in w.ferry("codex", "--app", "--", "--version", ok=False)[1]
+
+        # Killed before Codex was shown the session: the background makes up for it.
+        path = w.env["PATH"]
+        w.env["PATH"] = f"{w.dir}/broken:{path}"
+        w.claude("SAY-lost")
+        e, _ = w.ferry("codex", "--no-open", "--session", sid(max(w.logs("claude"), key=os.path.getmtime)))
+        w.env["PATH"] = path
+        engine = Engine(w)
+        assert e not in engine.listed()
+        with Serving(w) as s:
+            w.claude("SAY-five")
+            d = s.until("codex", "SAY-five")
+            end = time.time() + 10
+            while not {d, e} <= set(engine.listed()):
+                assert time.time() < end, "what the background brings is not listed"
+                time.sleep(0.2)
+    finally:
+        engine.p.kill()
+        engine.guard.cancel()
+    return w.name
+
+
 def nothing_there():
     w = World("empty folder and empty session")
     _, said = w.ferry("codex", "--no-open", ok=False)
@@ -1209,7 +1457,7 @@ def nothing_there():
 def main():
     cases = [lambda: round_trip("claude", "codex"), lambda: round_trip("codex", "claude"), lambda: round_trip("claude", "grok"),
              lambda: round_trip("grok", "codex"), lambda: round_trip("claude", "agy"), lambda: round_trip("agy", "codex"), lambda: round_trip("agy", "grok"),
-             all_four, open_in_antigravity, all_three, serving_all, both_moved,
+             apps, places, open_in_apps, all_four, open_in_antigravity, all_three, serving_all, both_moved,
              lambda: compacted("claude", "codex"), lambda: compacted("codex", "claude"), still_open, nothing_there, killed_halfway, choosing, asking, in_the_background, chosen, screen, updating, removed,
              lambda: serving("claude", "codex"), lambda: serving("codex", "claude"), lambda: serving("grok", "claude"),
              lambda: left_open("claude", "codex"), lambda: left_open("codex", "agy"), lambda: left_open("agy", "claude"),
